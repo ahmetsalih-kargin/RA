@@ -500,8 +500,18 @@ def test_ctrl_c_during_a_retry_leaks_nothing(lockdir, monkeypatch):
         os.close(other)
 
 
-def test_the_image_lock_is_not_retried(tmp_path, monkeypatch):
-    """Only the firmware lock meets the pruner; the image lock is BUSY at once."""
+def test_the_image_lock_waits_for_another_images_analysis(tmp_path, monkeypatch):
+    """drop_leftover_rules (firmae.config) holds it for some 40 ms while it looks
+    for processes of this image: its run was skipped as BUSY."""
+    path = tmp_path / ".firmae.lock"
+    other = take(path)
+    clock = Clock(on_sleep=lambda n: n == 3 and os.close(other))
+    monkeypatch.setattr(pipeline, "time", clock)
+    os.close(Pipeline._flock(str(path), "image 1"))
+    assert len(clock.sleeps) == 3
+
+
+def test_a_held_image_lock_is_busy_after_half_a_second(tmp_path, monkeypatch):
     path = tmp_path / ".firmae.lock"
     other = take(path, pid=4242)
     clock = Clock()
@@ -509,7 +519,8 @@ def test_the_image_lock_is_not_retried(tmp_path, monkeypatch):
     try:
         with pytest.raises(FirmAEError) as e:
             Pipeline._flock(str(path), "image 1")
-        assert e.value.code == ExitCode.BUSY and clock.sleeps == []
+        assert e.value.code == ExitCode.BUSY and "(pid 4242)" in e.value.message
+        assert 0.2 <= sum(clock.sleeps) <= 1
     finally:
         os.close(other)
 

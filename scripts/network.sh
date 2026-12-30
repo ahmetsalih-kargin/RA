@@ -3,6 +3,12 @@
 BUSYBOX=/firmadyne/busybox
 ACTION=`${BUSYBOX} cat /firmadyne/network_type`
 
+# brctl show names a bridge only in the line of its first interface; the other
+# interfaces follow alone, one per line
+bridge_of_eth0() {
+  ${BUSYBOX} brctl show | ${BUSYBOX} awk 'NF > 1 {bridge = $1} $NF == "eth0" {print bridge}'
+}
+
 if (${FIRMAE_NET}); then
   ${BUSYBOX} sleep 10
 
@@ -38,8 +44,8 @@ if (${FIRMAE_NET}); then
       # netgear WNR2000v5-V1.0.0.34
       # dlink DIR-505L_FIRMWARE_1.01.ZIP
       # tplink TL-WA850RE_V5_180228.zip
-      if (${BUSYBOX} brctl show | ${BUSYBOX} grep "eth0"); then
-        WAN_BRIDGE=$(${BUSYBOX} brctl show | ${BUSYBOX} grep "eth0" | ${BUSYBOX} awk '{print $1}')
+      WAN_BRIDGE=$(bridge_of_eth0)
+      if [ -n "${WAN_BRIDGE}" ]; then
         ${BUSYBOX} brctl delif ${WAN_BRIDGE} eth0
       fi
       IP=$(${BUSYBOX} ip addr show ${NET_BRIDGE} | ${BUSYBOX} grep -m1 "inet\b" | ${BUSYBOX} awk '{print $2}' | ${BUSYBOX} cut -d/ -f1)
@@ -47,8 +53,8 @@ if (${FIRMAE_NET}); then
       ${BUSYBOX} brctl addif ${NET_BRIDGE} eth0
       ${BUSYBOX} ifconfig ${NET_INTERFACE} 0.0.0.0 up
     elif [ ${ACTION} == "bridgereload" ]; then
-      if (${BUSYBOX} brctl show | ${BUSYBOX} grep "eth0"); then
-        WAN_BRIDGE=$(${BUSYBOX} brctl show | ${BUSYBOX} grep "eth0" | ${BUSYBOX} awk '{print $1}')
+      WAN_BRIDGE=$(bridge_of_eth0)
+      if [ -n "${WAN_BRIDGE}" ]; then
         ${BUSYBOX} brctl delif ${WAN_BRIDGE} eth0
       fi
       ${BUSYBOX} ifconfig ${NET_BRIDGE} 192.168.0.1

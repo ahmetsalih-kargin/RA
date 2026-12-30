@@ -56,6 +56,7 @@ esac
     "scripts/makeImage.sh": """#!/bin/bash
 echo "building image for $1 $2 $3"
 if [ "${STUB_IMAGE_RC:-0}" != 0 ]; then echo "image boom"; exit $STUB_IMAGE_RC; fi
+echo disk > "scratch/$1/image.raw"
 touch "$PROJECT/image_done"
 """,
     "scripts/makeNetwork.py": """import os, sys
@@ -170,6 +171,7 @@ def built(work, run_sh=None, emulation=True):
     (work / "run.sh").write_text(mn.runShWrapper(int(IID)) if run_sh is None else run_sh)
     (work / "run.sh").chmod(0o755)
     os.symlink("./run.sh", work / "run_debug.sh")
+    (work / "image.raw").write_text("disk")
     for name, text in (("web", "true"), ("ping", "true"), ("ip", "192.168.0.1")):
         (work / name).write_text(text + "\n")
     if emulation:
@@ -246,6 +248,24 @@ def test_a_current_image_is_reused(project):
     assert "already succeed emulation!!!" in out
     assert not (project / "image_done").exists()
     assert (work / "run.sh").read_text() == mn.runShWrapper(int(IID))
+
+
+@pytest.mark.parametrize("option", ["check", "run"])
+def test_an_image_without_its_disk_is_built_again(project, option):
+    """image.raw is not kept with files that were set aside, and people remove it to save
+    space: nothing ran, or check mode said that it works."""
+    (project / "scripts/run_mode.sh").write_text('cat "scratch/$2/image.raw" > "$PROJECT/disk"\n')
+    assert run(project)[0] == ExitCode.OK
+    work = project / "scratch" / IID
+    (work / "run.sh").write_text(mn.runShWrapper(int(IID)))
+    (work / mn.EMULATION_FILE).write_text("FORMAT=1\n")
+    (work / "image.raw").unlink()
+    (project / "image_done").unlink()
+    code, out, _ = run(project, option=option)
+    assert code == ExitCode.OK and (project / "image_done").exists() and (work / "image.raw").exists()
+    assert out.count("image.raw is missing: building the image again") == 1
+    assert (work / "result").read_text() == "true\n"
+    assert option == "check" or (project / "disk").read_text() == "disk\n"
 
 
 @pytest.mark.parametrize("how", ["old script", "no emulation.conf", "symlink", "no network found"])
@@ -388,6 +408,7 @@ def test_check_mode_skips_firmware_that_already_succeeded(project):
     work = project / "scratch" / IID
     work.mkdir(parents=True)
     (work / "result").write_text("true\n")
+    (work / "image.raw").write_text("disk")
     code, out, _ = run(project)
     assert code == ExitCode.OK
     assert not (project / "image_done").exists()
@@ -399,6 +420,7 @@ def test_check_mode_skip_rewrites_the_result_for_docker_helper(project):
     work = project / "scratch" / IID
     work.mkdir(parents=True)
     (work / "result").write_text("true\n")
+    (work / "image.raw").write_text("disk")
     os.utime(work / "result", (1000, 1000))
     t0 = time.time()
     code, _, _ = run(project)
@@ -724,6 +746,10 @@ def as_user(project, monkeypatch, tmp_path):
     from scripts import util
     register = Mock(return_value=IID)
     recorded = Mock()
+    extracted = Mock(return_value=True)          # what the database says about an unmarked image
+    monkeypatch.setattr(util, "rootfs_extracted", extracted, raising=False)
+    filename = Mock(return_value=None)           # ... and the name it was registered with
+    monkeypatch.setattr(util, "image_filename", filename, raising=False)
     monkeypatch.setattr(util, "register_image", register)
     monkeypatch.setattr(util, "record_extraction", recorded)
     me = pwd.getpwuid(os.getuid())
@@ -780,7 +806,7 @@ def as_user(project, monkeypatch, tmp_path):
         return 0, False
     monkeypatch.setattr(pipeline, "run_with_timeout", spy)
     return _NS(calls=calls, events=events, behaviour=behaviour, base=tmp_path / "xbase", user=me,
-               register=register, recorded=recorded)
+               register=register, recorded=recorded, extracted=extracted, filename=filename)
 
 
 def test_extract_user_unset_runs_the_extractor_as_before(project, monkeypatch):
@@ -881,9 +907,9 @@ def test_extract_user_failure_cleans_the_workspace(project, as_user, rc, timeout
 
 def test_extract_user_hostile_tarball_is_refused(project, as_user):
     import tarfile
-    as_user.behaviour["tar"] = _tiny_tgz([("./dev/sda", tarfile.BLKTYPE)])
+    as_user.behaviour["tar"] = _tiny_tgz([("./../etc", tarfile.DIRTYPE)])
     code, out, _ = run(project)
-    assert code == ExitCode.EXTRACTION and "output refused" in out and "device" in out
+    assert code == ExitCode.EXTRACTION and "output refused" in out and "with '..'" in out
     assert not (project / "images" / ("%s.tar.gz" % IID)).exists()
     assert os.listdir(str(as_user.base)) == []
 
@@ -892,7 +918,7 @@ def test_extract_user_output_of_another_firmware_is_ignored(project, as_user):
     """The extractor of this firmware also writes images of id 1 (another firmware)."""
     as_user.behaviour["extra"] = {"1.tar.gz": _tiny_tgz(), "1.kernel": b"EVIL"}
     assert run(project)[0] == ExitCode.OK
-    assert sorted(os.listdir(str(project / "images"))) == [IID + ".kernel", IID + ".tar.gz"]
+    assert sorted(os.listdir(str(project / "images"))) == [IID + ".kernel", IID + ".md5", IID + ".tar.gz"]
     assert (project / "images" / (IID + ".kernel")).read_bytes() == b"KERNEL"
 
 

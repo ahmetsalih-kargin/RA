@@ -13,11 +13,14 @@ from selenium.webdriver.common.by import By
 # "No, I want to configure the Internet connection myself."
 # R6200v2
 # "No. I want to manually enter configuration settings using the NETGEAR genie wizard."
-netgear_pattern = re.compile(r"No[,.]( I want to).+(configur)")
+# (the sentence is short; without the limit the search is quadratic)
+netgear_pattern = re.compile(r"No[,.]( I want to).{1,500}?(configur)")
 
 
 def Initialize():
     os.environ["PATH"] = os.getcwd() + ":" + os.environ["PATH"]
+    # Selenium Manager reports its use to a statistics service otherwise
+    os.environ["SE_AVOID_STATS"] = "true"
 
 
 class Initializer:
@@ -33,7 +36,7 @@ class Initializer:
 
         if self.brand == "netgear":
             self.auth = "admin:password"
-            self.pattern = re.compile(r"No[,.]( I want to).+(configur)")
+            self.pattern = netgear_pattern
         elif self.brand == "asus":
             self.auth = "admin:admin"
             self.pattern = re.compile(r"(Quick Internet Setup)")
@@ -57,6 +60,7 @@ class Initializer:
                 raise SystemExit("FIRMAE_BROWSER_PROFILE_DIR must be an absolute path")
             options.add_argument("--user-data-dir=" + profile)
         options.add_argument("--screen-size=1200x600")
+        options.add_argument("--no-proxy-server")   # of the environment or the desktop
         self.driver = webdriver.Chrome(options=options)
         if self.auth:
             self.driver.get("http://" + self.auth + "@" + self.ip)

@@ -47,14 +47,18 @@ def check_world(repo_root, tmp_path, monkeypatch, capsys):
     shutil.copy(repo_root / "firmae.config", root)
     work = root / "scratch" / "5"
     work.mkdir(parents=True)
-    # alive during the check: a dead emulation is not probed (test_check_py.py)
-    (work / "run.sh").write_text("#!/bin/bash\nexec sleep 60\n")
+    # alive during the check, as this image's QEMU: nothing else is probed (test_check_py.py)
+    (work / "image.raw").write_text("")
+    (work / "run.sh").write_text("#!/bin/bash\nexec -a qemu-system-mipsel python3 -c 'import time; time.sleep(60)' "
+                                 "-drive file=%s/image.raw\n" % work)
     (work / "run.sh").chmod(0o755)
     bindir = tmp_path / "bin"
     bindir.mkdir()
     log = tmp_path / "net_log"
     stub(bindir, "curl", 'echo "curl $*" >> %s; exit 7' % log)
     stub(bindir, "ping", 'echo "ping $*" >> %s; exit 1' % log)
+    stub(bindir, "ip", 'for i in {1..10}; do echo "3: %s0    inet 192.0.2.250 peer 10.0.0.$i/32 scope global"; done'
+         % check.tap_prefix(str(root), "5"))
     monkeypatch.setenv("PATH", "%s:%s" % (bindir, os.environ["PATH"]))
     monkeypatch.delenv("FIRMAE_DOCKER", raising=False)
 

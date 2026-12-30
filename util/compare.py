@@ -3,8 +3,13 @@ emulation produced (evaluation helper, not part of the main pipeline).
 
 Needs root (losetup/mount). File names come from the firmware, so nothing is
 ever passed through a shell and symlinks are never followed.
+
+Below work/<brand>/<image>/image: a changed file under its own name with its
+<name>.diff, a file that only the image has as <name>.new, and one that was
+deleted from the image as <name>.deleted.
 """
 
+import errno
 import filecmp
 import os
 import shutil
@@ -64,18 +69,44 @@ def getimage(tarfile):
 
 def skip_dir(rootdir):
     """rootdir is the directory inside the image, e.g. '/etc' ('' for root)."""
-    return rootdir.startswith(SKIPPED_PREFIXES)
+    return any(rootdir == p or rootdir.startswith(p + "/") for p in SKIPPED_PREFIXES)
+
+
+def remove_output(path):
+    if os.path.lexists(path):
+        os.remove(path)
+
+
+def create_output(path):
+    """Open a new output file (binary). We run as root and the outputs next to it
+    have names and link targets of the firmware: whatever is at `path` is replaced,
+    never written through."""
+    remove_output(path)
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "wb")
+
+
+def make_output_dir(resultDir, rootdir):
+    """Create resultDir/rootdir and return it. An earlier output of the same name (a
+    copied link!) must not redirect what is written below: it is replaced."""
+    os.makedirs(resultDir, exist_ok=True)
+    path = resultDir
+    for part in rootdir.split("/")[1:]:
+        path = os.path.join(path, part)
+        if os.path.islink(path) or not os.path.isdir(path):
+            remove_output(path)
+            os.mkdir(path)
+    return path
 
 
 def copy_file(src, dst):
     """Copy a file (a symlink is copied as a link, never followed). An
     existing destination is replaced, never written through."""
-    if os.path.lexists(dst):
-        os.remove(dst)
     if os.path.islink(src):
+        remove_output(dst)
         os.symlink(os.readlink(src), dst)
     else:
-        shutil.copy(src, dst)
+        with open(src, "rb") as f, create_output(dst) as out:
+            shutil.copyfileobj(f, out)
 
 
 def files_equal(a, b):
@@ -94,11 +125,12 @@ def is_comparable(path):
 def write_diff(a, b, out):
     """Write `diff a b` into the file `out`."""
     if os.path.islink(a) or os.path.islink(b):
-        with open(out, "w") as f:
+        with create_output(out) as f:
             for p in (a, b):
-                f.write("%s -> %s\n" % (p, os.readlink(p) if os.path.islink(p) else "(not a symlink)"))
+                f.write(os.fsencode("%s -> %s\n" % (
+                    p, os.readlink(p) if os.path.islink(p) else "(not a symlink)")))
         return
-    with open(out, "w") as f:
+    with create_output(out) as f:
         res = subprocess.run(["diff", "--", a, b], stdout=f)
     if res.returncode > 1:
         print("[-] diff failed for " + b)
@@ -143,6 +175,8 @@ def checkExist(brand, tarfile, imagefile):
             for filename in filenames:
                 if filename.find("preinit") != -1:
                     filepath = os.path.join(dirname, filename)
+                    if not is_comparable(filepath):
+                        continue
                     print("[*] find init file : " + filepath)
                     dstfilepath = os.path.join(resultDir, os.path.relpath(filepath, tardir))
                     os.makedirs(os.path.dirname(dstfilepath), exist_ok=True)
@@ -157,35 +191,58 @@ def compareconf(brand, tarfile, imagefile):
         for filename in filenames:
             if filename not in fileList:
                 src = os.path.join(dirname, filename)
+                if not is_comparable(src):       # e.g. a socket of QEMU
+                    continue
                 print("[*] find config file : " + src)
                 os.makedirs(resultDir, exist_ok=True)
                 copy_file(src, os.path.join(resultDir, filename))
 
 
-def compare_trees(tardir, imagedir, resultDir):
-    for dirname, dirnames, filenames in os.walk(imagedir):
-        rel = os.path.relpath(dirname, imagedir)
+def compared_files(root):
+    """(directory inside the image, path, file name) of the files of a tree that are compared"""
+    for dirname, dirnames, filenames in os.walk(root):
+        rel = os.path.relpath(dirname, root)
         rootdir = "" if rel == "." else "/" + rel
         if skip_dir(rootdir):
             continue
         for filename in filenames:
-            if filename.endswith("ttyS1"):
-                continue
-            tarfilepath = os.path.join(tardir, rootdir.lstrip("/"), filename)
-            imagefilepath = os.path.join(dirname, filename)
-            resultfilefolder = os.path.join(resultDir, rootdir.lstrip("/"))
+            path = os.path.join(dirname, filename)
+            if not filename.endswith("ttyS1") and is_comparable(path):
+                yield rootdir, path, filename
 
-            if not is_comparable(imagefilepath):
-                continue
 
-            if not os.path.lexists(tarfilepath):
-                os.makedirs(resultfilefolder, exist_ok=True)
-                copy_file(imagefilepath, os.path.join(resultfilefolder, filename + ".new"))
-            elif is_comparable(tarfilepath) and not files_equal(tarfilepath, imagefilepath):
-                os.makedirs(resultfilefolder, exist_ok=True)
-                copy_file(imagefilepath, os.path.join(resultfilefolder, filename))
-                write_diff(tarfilepath, imagefilepath,
-                           os.path.join(resultfilefolder, filename + ".diff"))
+def counterpart(root, rootdir, filename):
+    """Path of a file in the other tree, None if it is not there. A directory of that
+    tree can be a link, e.g. to one of the host: such a link is not followed."""
+    folder = os.path.normpath(os.path.join(os.path.realpath(root), rootdir.lstrip("/")))
+    path = os.path.join(folder, filename)
+    return path if os.path.realpath(folder) == folder and os.path.lexists(path) else None
+
+
+def compare_trees(tardir, imagedir, resultDir):
+    def output(rootdir, copied, name, original=None):
+        try:
+            folder = make_output_dir(resultDir, rootdir)
+            copy_file(copied, os.path.join(folder, name))
+            if original:
+                write_diff(original, copied, os.path.join(folder, name + ".diff"))
+        except OSError as e:
+            # names of the firmware: a directory is called like this output, or the
+            # suffix makes the name too long. The other files are still compared.
+            if e.errno not in (errno.EISDIR, errno.ENAMETOOLONG):
+                raise
+            print("[-] %r was not saved: %s" % (rootdir + "/" + name, e), file=sys.stderr)
+
+    for rootdir, imagefilepath, filename in compared_files(imagedir):
+        tarfilepath = counterpart(tardir, rootdir, filename)
+        if tarfilepath is None:
+            output(rootdir, imagefilepath, filename + ".new")
+        elif is_comparable(tarfilepath) and not files_equal(tarfilepath, imagefilepath):
+            output(rootdir, imagefilepath, filename, original=tarfilepath)
+
+    for rootdir, tarfilepath, filename in compared_files(tardir):
+        if counterpart(imagedir, rootdir, filename) is None:
+            output(rootdir, tarfilepath, filename + ".deleted")
 
 
 def compare(brand, tarfile, imagefile):

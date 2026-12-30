@@ -20,10 +20,13 @@ Memory: files are read in 1 MiB blocks, never as a whole -- firmware images
 contain files of hundreds of MB, and the tools above streamed too. Limits of
 the streaming: a grep_files() match must be shorter than OVERLAP bytes to be
 found across a block boundary (the patterns used are 7-15 bytes), and a single
-printable run longer than MAX_RUN bytes is reported in pieces.
+printable run longer than MAX_RUN bytes is reported in pieces. iter_strings()
+looks at the first MAX_STRINGS bytes of a file, and a file that has to be read
+or parsed as a whole is skipped when it is larger than MAX_TEXT.
 """
 
 import fnmatch
+import itertools
 import os
 import re
 import stat
@@ -31,6 +34,9 @@ import stat
 CHUNK = 1 << 20
 OVERLAP = 4096
 MAX_RUN = 16 << 20
+MAX_STRINGS = 32 << 20    # a CGI or UPnP program is far smaller
+MAX_TEXT = 1 << 20        # pages, scripts, HNAP templates (largest one seen: 200 kB)
+MAX_LOG_LINE = 4096       # the kernel cuts a command line at 400 characters
 
 _PRINTABLE = re.compile(rb"[\t\x20-\x7e]{4,}")
 _PRINTABLE_BYTES = b"\t" + bytes(range(0x20, 0x7F))
@@ -79,6 +85,37 @@ def _chunks(path, st=None):
             yield block
 
 
+def read_text(path):
+    """Content of a file that is parsed as a whole (bytes). OSError if it is
+    unreadable or larger than MAX_TEXT: parsing costs a multiple of the size."""
+    with open(path, "rb") as f:
+        data = f.read(MAX_TEXT + 1)
+    if len(data) > MAX_TEXT:
+        raise OSError("larger than %d bytes" % MAX_TEXT)
+    return data
+
+
+def log_lines(path, start=0, last=False):
+    """(offset, text) of every line of a growing log from byte `start` on. The
+    guest writes it: a line longer than MAX_LOG_LINE comes in pieces, and the last
+    line can still be half written. It is left out until its newline is there, but
+    not when `last` says that nobody reads the log again."""
+    try:
+        if not _is_regular(os.lstat(path)):
+            return
+        f = open(path, "rb")
+    except OSError:
+        return
+    with f:
+        f.seek(start)
+        while True:
+            line = f.readline(MAX_LOG_LINE)
+            if not line or not (last or line.endswith(b"\n") or len(line) == MAX_LOG_LINE):
+                return
+            yield start, line.decode("ascii", "replace")
+            start += len(line)
+
+
 def _contains(path, rx, st=None):
     tail = b""
     for block in _chunks(path, st):
@@ -94,7 +131,7 @@ def iter_strings(path, min_len=4):
     one at a time."""
     rx = _PRINTABLE if min_len == 4 else re.compile(rb"[\t\x20-\x7e]{%d,}" % min_len)
     carry = b""                       # printable run that may continue in the next block
-    for block in _chunks(path):
+    for block in itertools.islice(_chunks(path), MAX_STRINGS // CHUNK):
         buf = carry + block
         carry = _printable_tail(buf)
         if len(carry) > MAX_RUN:      # pathological: flush instead of growing without bound
@@ -144,11 +181,12 @@ def grep_files(root, regex, ignore_case=False):
 
 
 def grep_lines(root, regex):
-    """`grep -r regex root` -> list of (path, line) for matching lines (bytes regex)."""
+    """`grep -r regex root` -> list of (path, line) for matching lines (bytes regex)
+    of the files up to MAX_TEXT bytes."""
     rx = re.compile(regex)
     out = []
     for path, st in _walk(root):
-        if not _is_regular(st) or not _contains(path, rx, st):
+        if not _is_regular(st) or st.st_size > MAX_TEXT or not _contains(path, rx, st):
             continue
         try:
             with open(path, "rb") as f:

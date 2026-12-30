@@ -3,6 +3,7 @@
 import importlib
 import os
 import sys
+import time
 import types
 
 import pytest
@@ -77,6 +78,13 @@ def test_non_root_keeps_the_sandbox(initializer, monkeypatch):
     assert "--no-sandbox" not in args and "--headless" in args
 
 
+def test_chrome_uses_no_proxy(initializer, monkeypatch):
+    mod, cap = initializer
+    set_euid(monkeypatch, 1000)
+    monkeypatch.delenv("FIRMAE_CHROME_NO_SANDBOX", raising=False)
+    assert "--no-proxy-server" in run_connect(mod, cap)
+
+
 def test_env_override_cannot_disable_sandbox(initializer, monkeypatch):
     mod, cap = initializer
     set_euid(monkeypatch, 1000)
@@ -119,3 +127,28 @@ def test_relative_profile_dir_is_refused(initializer, monkeypatch):
     monkeypatch.setenv("FIRMAE_BROWSER_PROFILE_DIR", "profile")
     with pytest.raises(SystemExit):
         run_connect(mod, cap)
+
+
+def test_selenium_manager_sends_no_statistics(initializer, monkeypatch):
+    mod, _ = initializer
+    monkeypatch.setenv("PATH", os.environ["PATH"])
+    monkeypatch.setenv("SE_AVOID_STATS", "")
+    mod.Initialize()
+    assert os.environ["SE_AVOID_STATS"] == "true"
+
+
+def test_netgear_pattern_finds_the_wizard_page(initializer):
+    mod, _ = initializer
+    assert mod.Initializer("netgear", "192.0.2.1").pattern is mod.netgear_pattern
+    for text in ("No, I want to configure the Internet connection myself.",
+                 "No. I want to manually enter configuration settings using the NETGEAR genie wizard."):
+        page = '<input type="radio">yes <input type="radio">' + text
+        assert mod.Initializer.GetRadioIdx(None, page) == 1
+    assert mod.Initializer.GetRadioIdx(None, "No, I want to go home") is None
+
+
+def test_netgear_pattern_is_fast_on_a_hostile_page(initializer):
+    mod, _ = initializer
+    start = time.monotonic()
+    assert not mod.netgear_pattern.search("No, I want to" * 80000)          # 1 MB
+    assert time.monotonic() - start < 10

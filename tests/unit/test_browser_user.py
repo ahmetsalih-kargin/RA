@@ -105,7 +105,7 @@ def test_unset_runs_the_initializer_directly(tree):
 
 def test_unset_path_is_the_original_line(repo_root):
     text = (repo_root / "analyses" / "analyses_all.sh").read_text()
-    line = ('    { time ./initializer.py "$BRAND" "$TARGET" > "$LOG_DIR/initializer_log" 2>&1 ; } '
+    line = ('    { time "${LIMITED[@]}" ./initializer.py "$BRAND" "$TARGET" > "$LOG_DIR/initializer_log" 2>&1 ; } '
             '2> "$LOG_DIR/initializer_time" || rc=$?')
     assert line in text.splitlines()
     assert text.count("./initializer.py") == 2      # the original line + the setpriv one
@@ -235,6 +235,19 @@ def test_the_browser_does_not_get_the_image_lock(tree):
     _, steps, _ = run_all(tree, FIRMAE_BROWSER_USER=ME.pw_name, BASH_ENV=str(tree / "open9"))
     assert steps["initializer"] == "0"
     assert "image.lock" not in (tree / "log" / "initializer_proc").read_text()
+
+
+def test_the_limit_of_a_step_ends_the_browser(tree):
+    """`timeout` ends only `setsid --wait`; the session of the account is ended by the cleanup."""
+    ini = tree / "proj" / "analyses" / "initializer.py"
+    ini.write_text('#!/bin/bash\necho 1 > "%s/log/pgrep_live"\nexec /bin/sleep 3\n' % tree)
+    # not PID 1: there must be no `kill -1`, which is only written down here
+    (tree / "no_kill").write_text('kill() { echo "$*" >> "%s/kills"; }; unset BASH_ENV\n' % tree)
+    res, steps, _ = run_all(tree, FIRMAE_BROWSER_USER=ME.pw_name, FIRMAE_TIMEOUT_ANALYSIS_STEP="1",
+                            BASH_ENV=str(tree / "no_kill"))
+    assert steps["initializer"] == "124" and steps["nmap"] == "0", res.stdout
+    assert (tree / "log" / "pkill_calls").read_text() == "-KILL -U %d\n" % ME.pw_uid
+    assert os.listdir(str(tree / "bbase")) == [] and not (tree / "kills").exists()
 
 
 def test_survivors_stop_the_initializer(tree):

@@ -12,7 +12,9 @@ import re
 from datetime import datetime, timezone
 
 from .security import (
+    is_valid_brand,
     is_valid_iid,
+    printable,
     read_regular_file_capped,
     read_tail_file_capped,
     resolve_within,
@@ -381,10 +383,11 @@ def list_firmwares(root):
                 continue
             # Guess brand from first subdirectory if nested (e.g. firmwares/dlink/DIR-868L.zip)
             parts = rel.split("/")
-            guessed_brand = parts[0] if len(parts) > 1 else ""
+            guessed_brand = parts[0] if len(parts) > 1 and is_valid_brand(parts[0]) else ""
             files.append({
                 "path": rel,
-                "name": fname,
+                "display": printable(rel),
+                "name": printable(fname),
                 "size": size,
                 "mtime": mtime,
                 "guessed_brand": guessed_brand,

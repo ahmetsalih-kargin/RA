@@ -614,6 +614,9 @@ def dhcp_check(repo_root, tmp_path, procs, monkeypatch, capsys):
     # the last argument is the URL
     stub(bindir, "curl", 'echo "curl ${@: -1}" >> %s; [ -n "${CURL_OK:-}" ] && [ "${@: -1}" = "$CURL_OK" ]' % netlog)
     stub(bindir, "ping", 'echo "ping $*" >> %s; exit 0' % netlog)
+    # TAP images: 192.168.0.1 is at the other end of this image's TAP
+    tap = check.tap_prefix(str(root), "5") + "0"
+    stub(bindir, "ip", 'echo "3: %s    inet 192.168.0.2 peer 192.168.0.1/32 scope global %s"' % (tap, tap))
     fake = tmp_path / "fakeqemu.py"
     fake.write_text(FAKE_QEMU)
     monkeypatch.setenv("PATH", "%s:%s" % (bindir, os.environ["PATH"]))
@@ -668,6 +671,7 @@ def dhcp_check(repo_root, tmp_path, procs, monkeypatch, capsys):
     run.work = work
     run.qemu = qemu
     run.foreign = foreign
+    run.tap = tap
     return run
 
 
@@ -845,10 +849,11 @@ def test_dhcp_check_leading_zeros_are_decimal(dhcp_check):
 
 @linux
 def test_tap_branch_ignores_the_mapping_file(dhcp_check):
-    """TAP mode is unchanged: the guest IPs from ip.N, check_network with ping."""
+    """TAP mode: the guest IPs from ip.N, check_network with ping."""
+    dhcp_check.qemu([])
     calls, state, _ = dhcp_check(mapping(10123, 10124), isdhcp="false", ips=("192.168.0.1",),
                                  run_sh='python3 -c "import time; time.sleep(30)"')
-    assert "ping -c 1 192.168.0.1" in calls
+    assert "ping -c 1 -I %s 192.168.0.1" % dhcp_check.tap in calls
     assert "curl http://192.168.0.1" in calls
     assert not any("127.0.0.1" in c for c in calls)
     assert state["ping"] == "true" and state["ip"] == "192.168.0.1" and "web" not in state

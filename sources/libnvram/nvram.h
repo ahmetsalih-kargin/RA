@@ -1,16 +1,26 @@
 #ifndef INCLUDE_NVRAM_H
 #define INCLUDE_NVRAM_H
 
-// Gets the ID of the semaphore. If uninitialized, will initialize both the semaphore and NVRAM.
-static int sem_get(void);
-// Locks the binary semaphore. Will block.
-static int sem_lock(void);
-// Unlocks the binary semaphore.
-static void sem_unlock(int semid);
+struct sem_guard;
+struct defaults_report;
 
+// Gets the ID and key of the semaphore, which will be created if necessary.
+static int sem_get(int *key);
+// Locks the binary semaphore and holds back signals. Will block.
+static void sem_acquire(struct sem_guard *guard);
+// Same, but will initialize NVRAM first if that has not been done.
+static void sem_lock(struct sem_guard *guard);
+// Unlocks the binary semaphore and restores the signal mask.
+static void sem_unlock(struct sem_guard *guard);
+
+/* The following functions expect the lock to be held. */
+
+// Sets all default NVRAM values, and notes what was found for print_defaults().
+// The tables are symbols of the calling process, and can be left out.
+static int load_defaults(struct defaults_report *report, int tables);
 // Sets default NVRAM values using the built-in NVRAM_DEFAULTS table.
 static int nvram_set_default_builtin(void);
-// Sets default NVRAM values using the override values from OVERRIDE_POINT. Will hold lock.
+// Sets default NVRAM values using the override values from OVERRIDE_POINT.
 static int nvram_set_default_image(void);
 // Sets default NVRAM values from external table defined in NVRAM_DEFAULTS_PATH.
 static int nvram_set_default_table(const char *tbl[]);
@@ -18,7 +28,7 @@ static int nvram_set_default_table(const char *tbl[]);
 /* The following functions form the standard NVRAM API. Functions that return integers
  * will generally return E_SUCCESS/E_FAILURE, with the exception of nvram_get_int(). */
 
-// Initializes NVRAM with default values. Will hold lock.
+// Initializes NVRAM with default values, unless any process has done so already. Will hold lock.
 int nvram_init(void);
 // Restores original NVRAM default values.
 int nvram_reset(void);
@@ -51,11 +61,11 @@ int nvram_getall(char *buf, size_t len);
 
 // Given a key and value, sets the corresponding NVRAM value. Will hold lock.
 int nvram_set(const char *key, const char *val);
-// Given a key and value as integer, sets the corresponding NVRAM value. Will hold lock.
+// Given a key and value as integer, sets the corresponding NVRAM value, as decimal text. Will hold lock.
 int nvram_set_int(const char *key, const int val);
 // Given a key, unsets the corresponding NVRAM value. Will hold lock.
 int nvram_unset(const char *key);
-// Reloads default NVRAM values.
+// Reloads default NVRAM values. Will hold lock.
 int nvram_set_default(void);
 
 // Adds a list entry to a NVRAM value.

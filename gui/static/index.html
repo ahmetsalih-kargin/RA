@@ -3,7 +3,6 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="firmae-csrf" content="__FIRMAE_CSRF_TOKEN__" />
   <title>FirmAE — Firmware Emulation &amp; Analysis Studio</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -89,6 +88,11 @@
           </div>
         </div>
       </header>
+
+      <div class="panel-notice hidden" id="panelNotice" role="alert">
+        <span id="panelNoticeText"></span>
+        <button class="btn btn-ghost btn-sm" id="btnNoticeReload" data-i18n="notice.reloadBtn">Sayfayı Yenile</button>
+      </div>
 
       <main class="content">
         <!-- ===================== DASHBOARD ===================== -->
@@ -228,7 +232,7 @@
                 <!-- Brand -->
                 <div class="field">
                   <label for="brandInput" data-i18n="run.brand">Marka (Brand)</label>
-                  <input type="text" id="brandInput" class="input" value="dlink" placeholder="dlink, tp-link, netgear, auto..." />
+                  <input type="text" id="brandInput" class="input" value="auto" placeholder="dlink, tp-link, netgear, auto..." />
                   <div class="chip-row" id="brandChips">
                     <button type="button" class="chip" data-brand="dlink">dlink</button>
                     <button type="button" class="chip" data-brand="tp-link">tp-link</button>

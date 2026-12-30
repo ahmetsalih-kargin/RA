@@ -903,7 +903,9 @@ static int i2c_smbus(struct uctx *c, struct mfd *m, void *arg)
         return e;
     if (s.read_write != SMB_READ && s.read_write != SMB_WRITE)
         return -E_INVAL;
-    if (s.size == SMB_QUICK)
+    /* the kernel does not look at the data of these: i2c_smbus_write_byte()
+     * passes NULL, its value is the command byte */
+    if (s.size == SMB_QUICK || (s.size == SMB_BYTE && s.read_write == SMB_WRITE))
         return 0;
     if (s.size > SMB_I2C_BLOCK_DATA || !s.data)
         return -E_INVAL;
@@ -965,11 +967,13 @@ static int i2c_ioctl(struct uctx *c, struct mfd *m, uint32_t req, void *arg)
     return -E_NOTTY;
 }
 
-/* user address of a transfer's tx/rx buffer, or 0 if it does not fit a pointer */
+/* user address of a transfer's tx/rx buffer, or 0 if it does not fit a pointer.
+ * On 32 bit, gcc sign-extends a pointer that is cast straight to uint64_t, so an
+ * ARM stack address 0xbe...... arrives as 0xffffffffbe....... */
 static int xfer_ptr(uint64_t v, uint8_t **p)
 {
     *p = (uint8_t *)(uintptr_t)v;
-    return (uint64_t)(uintptr_t)v == v;
+    return (uint64_t)(uintptr_t)v == v || (uint64_t)(int64_t)(intptr_t)v == v;
 }
 
 static int spi_message(struct uctx *c, struct mfd *m, uint32_t req, void *arg)

@@ -303,6 +303,10 @@ def world(repo_root, tmp_path, monkeypatch, capsys, procs):
     netlog = tmp_path / "net_log"
     stub(bindir, "curl", 'echo "curl $*" >> %s; [ -n "${CURL_OK:-}" ] && [ "${@: -1}" = "$CURL_OK" ]' % netlog)
     stub(bindir, "ping", 'echo "ping $*" >> %s; [ -n "${PING_OK:-}" ]' % netlog)
+    # `ip -4 -o addr show`: the guests of tap() below
+    addr = tmp_path / "addr"
+    addr.write_text("")
+    stub(bindir, "ip", 'cat "%s"' % addr)
     fake = tmp_path / "fake.py"
     fake.write_text(FAKE_QEMU)
     monkeypatch.setenv("PATH", "%s:%s" % (bindir, os.environ["PATH"]))
@@ -312,6 +316,7 @@ def world(repo_root, tmp_path, monkeypatch, capsys, procs):
         pass
     w = W()
     w.root, w.work, w.tmp, w.fake, w.bindir = root, work, tmp_path, fake, bindir
+    w.addr, w.netlog, w.prefix = addr, netlog, check.tap_prefix(str(root), IID)
 
     def set_run_sh(body):
         (work / "run.sh").write_text("#!/bin/bash\n%s\n" % body)
@@ -350,6 +355,18 @@ def tap(w, *ips):
     (w.work / "ip_num").write_text(str(len(ips)))
     for i, ip in enumerate(ips):
         (w.work / ("ip.%d" % i)).write_text(ip)
+    w.addr.write_text("1: lo    inet 127.0.0.1/8 scope host lo\\\n" + "".join(
+        peer("%s%d" % (w.prefix, i), ip) for i, ip in enumerate(ips)))
+
+
+def peer(device, guest):
+    """A line of `ip -4 -o addr show` for a TAP device with this guest."""
+    return ("7: %s    inet 192.0.2.250 peer %s/32 scope global %s\\       valid_lft forever preferred_lft forever\n"
+            % (device, guest, device))
+
+
+CURL = "curl --noproxy * --max-time 2 --output /dev/null --silent "
+HTTPS = "--insecure --tlsv1.0 --ciphers DEFAULT@SECLEVEL=0 "
 
 
 def test_output_contract_tap(world):
@@ -363,8 +380,7 @@ def test_output_contract_tap(world):
     assert lines[-1] == "=====  Check inferred emulation end  ====="
     assert world.state == {"ping": "true\n", "time_ping": "0\n", "ip": "192.168.0.1\n",
                            "web": "true\n", "time_web": "0\n"}
-    assert world.calls == ["curl --max-time 2 --output /dev/null --silent http://192.168.0.1",
-                           "ping -c 1 192.168.0.1"]
+    assert world.calls == [CURL + "--interface if!%s0 http://192.168.0.1" % world.prefix]
     # run.sh's stdout and stderr, nothing else
     assert (world.work / "emulation.log").read_text() == "started\nto-stderr\n"
     assert world.clock.slept[:2] == [10, 10]       # after run.sh, and before probing
@@ -443,6 +459,7 @@ def test_ip_num_is_parsed_as_before(world, ip_num, n_files, expected):
     (world.work / "ip_num").write_text(ip_num)
     for i in range(n_files):
         (world.work / ("ip.%d" % i)).write_text("10.0.0.%d\n" % (i + 1))
+    world.addr.write_text("".join(peer(world.prefix + "0", "10.0.0.%d" % i) for i in range(1, 11)))
     world.run()
     probed = sorted({c.split()[-1] for c in world.calls if c.startswith("ping ")})
     assert probed == sorted("10.0.0.%d" % (i + 1) for i in range(expected))
@@ -459,6 +476,7 @@ def test_invalid_guest_addresses_are_skipped_with_a_warning(world):
     """DD: ip.N must hold IPv4 addresses (it is written from the guest's serial log)."""
     tap(world, "10.0.0.1", "10.0.0.2 10.0.0.3", "-oProxyCommand=x", "999.1.1.1", "10.0.0.4\x00",
         "http://evil/ 1.2.3\t*", "fe80::1", "١.1.1.1")
+    world.addr.write_text("".join(peer(world.prefix + "0", "10.0.0.%d" % i) for i in range(1, 5)))
     rc, out, _ = world.run()
     probed = sorted({c.split()[-1] for c in world.calls if c.startswith("ping ")})
     assert probed == ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"]
@@ -483,7 +501,7 @@ def test_guest_addresses_the_host_must_not_probe_are_skipped(world, bad, reason)
     line = next(l for l in out.splitlines() if l.startswith("[!] ip.0: %s is " % bad))
     assert reason in line and line.endswith(", not a guest address: skipped")
     assert not any(bad in c for c in world.calls)
-    assert world.calls[0] == "curl --max-time 2 --output /dev/null --silent http://10.0.0.1"
+    assert world.calls[0] == CURL + "--interface if!%s1 http://10.0.0.1" % world.prefix
     assert world.state.get("ip") == "10.0.0.1\n" and "web" not in world.state
 
 
@@ -538,10 +556,13 @@ def test_host_has_address_treats_an_address_in_use_as_local(monkeypatch):
         assert made[-1].closed
 
 
+UP = (lambda ip: "tap0", lambda: True)          # device, running: this image's emulation is there
+
+
 def test_check_network_skips_addresses_of_this_host(capsys):
     """At probe time: an address assigned to the host (bind test) is not probed."""
     calls = []
-    r = check.check_network(["127.0.0.2", "192.0.2.123"], 30, clock=FakeClock(),
+    r = check.check_network(["127.0.0.2", "192.0.2.123"], 30, *UP, clock=FakeClock(),
                             run=lambda argv: calls.append(argv[-1]) or False)
     assert calls and set(calls) == {"http://192.0.2.123", "https://192.0.2.123", "192.0.2.123"}
     err = capsys.readouterr().err
@@ -558,7 +579,7 @@ def test_check_network_rechecks_at_probe_time_and_stops_when_only_host_addresses
         local.add("10.0.0.1")              # e.g. the address appears on a host interface
         return False
     clock = FakeClock()
-    check.check_network(["10.0.0.1"], 3600, clock=clock, run=run, is_local=lambda ip: ip in local)
+    check.check_network(["10.0.0.1"], 3600, *UP, clock=clock, run=run, is_local=lambda ip: ip in local)
     assert calls == ["http://10.0.0.1", "https://10.0.0.1", "10.0.0.1"]   # one round, then stop
     assert "10.0.0.1 is an address of this host" in capsys.readouterr().err
 
@@ -782,7 +803,7 @@ def test_read_tail_is_bounded_and_reads_regular_files_only(tmp_path):
 def test_check_network_stops_at_the_first_probe_after_the_emulation_died():
     left = [True] * 3
     calls = []
-    r = check.check_network(["10.0.0.1", "10.0.0.2"], 360, clock=FakeClock(), is_local=None,
+    r = check.check_network(["10.0.0.1", "10.0.0.2"], 360, *UP, clock=FakeClock(), is_local=None,
                             run=lambda argv: calls.append(argv[-1]) or argv[0] == "ping",
                             alive=lambda: bool(left) and left.pop())
     # three addresses probed (10.0.0.1, .2, .1), then no more; what was seen stays
@@ -815,7 +836,7 @@ def test_dhcp_ownership_failure_is_logged_and_ends_the_check(world, procs):
     assert "on 127.0.0.1 port(s) 10123/10124 (guest 80/443)" in out
     assert "no listener found on port 10123 (web=false)" in err
     assert "answer on 127.0.0.1:10123 does not count; web check stopped" in err
-    assert world.calls == ["curl --noproxy * --max-time 2 --output /dev/null --silent http://127.0.0.1:10123"]
+    assert world.calls == [CURL + "http://127.0.0.1:10123"]
 
 
 def test_dhcp_without_web_port_mapping_probes_nothing_and_does_not_wait(world):
@@ -833,6 +854,129 @@ def test_tap_without_addresses_does_not_wait_either(world):
     world.run_sh("exit 0")
     world.run()
     assert world.clock.slept == [10] and world.calls == []
+
+
+# ---------------------------------------------------------------- which guest answered
+# check_network exists twice: here for check_emulation, in firmae.config for the
+# modes of run_mode.sh. Both get the same devices, QEMU and answers and must send
+# the same probes and come to the same result.
+
+A, B = "10.0.0.1", "10.0.0.2"
+
+# (name, devices, QEMU, addresses, stub options, probes of the first round, result);
+# in the probes: h/s = curl http/https, p = ping, with the index of the address
+PROBES = [
+    ("web", "own", "yes", [A], {"CURL_OK": "http://" + A}, ["h0"], (A, True, True)),
+    ("ping only", "own", "yes", [A], {"PING_OK": "1"}, ["h0", "s0", "p0"], (A, True, False)),
+    ("https only", "own", "yes", [A], {"CURL_OK": "https://" + A}, ["h0", "s0"], (A, True, True)),
+    ("vlan", "vlan", "yes", [A], {"CURL_OK": "http://" + A}, ["h0"], (A, True, True)),
+    # a later address that only answers ping does not replace the web server's
+    ("web, then ping only", "own", "yes", [A, B], {"CURL_OK": "http://" + A, "PING_OK": "1"}, ["h0"], (A, True, True)),
+    ("ping only, then web", "own", "yes", [A, B], {"CURL_OK": "http://" + B, "PING_OK": "1"},
+     ["h0", "s0", "p0", "h1"], (B, True, True)),
+    # everything answers, but it is not this image
+    ("no QEMU", "own", "no", [A], {"CURL_OK": "http://" + A, "PING_OK": "1"}, [], ("None", False, False)),
+    ("no device", "", "yes", [A], {"CURL_OK": "http://" + A, "PING_OK": "1"}, [], ("None", False, False)),
+    ("another image's device", "other", "yes", [A], {"CURL_OK": "http://" + A, "PING_OK": "1"}, [],
+     ("None", False, False)),
+    ("address without peer", "plain", "yes", [A], {"CURL_OK": "http://" + A}, [], ("None", False, False)),
+    # QEMU is gone when the answer comes
+    ("QEMU ends", "own", "until the answer", [A], {"CURL_OK": "http://" + A, "PING_OK": "1"}, ["h0", "p0"],
+     ("None", False, False)),
+]
+
+
+@pytest.mark.parametrize("name,devices,emulation,ips,answers,probes,result", PROBES, ids=[p[0] for p in PROBES])
+@pytest.mark.parametrize("implementation", ["python", "bash"])
+def test_an_answer_counts_only_from_this_images_guest(world, monkeypatch, implementation, name, devices, emulation,
+                                                      ips, answers, probes, result):
+    tap(world, *ips)
+    names = {"own": world.prefix + "0", "vlan": world.prefix + "0.1", "other": "f012345670", "": None}
+    if devices == "plain":
+        world.addr.write_text("7: %s0    inet %s/24 scope global x\n" % (world.prefix, A))
+    elif devices != "own":
+        world.addr.write_text(peer(names[devices], A) if devices else "")
+    if emulation != "no":
+        q = world.qemu()
+        wait_for(lambda: procutil.qemu_pids(str(world.root / "scratch"), IID))
+    if emulation == "until the answer":
+        curl = world.bindir / "curl"
+        curl.write_text(curl.read_text().replace("#!/bin/bash\n", "#!/bin/bash\nkill %d\n"
+                        'while read -r -d "" _; do :; done 2>/dev/null < /proc/%d/cmdline\n' % (q.pid, q.pid)))
+    for k, v in answers.items():
+        monkeypatch.setenv(k, v)
+    timeout = 10 * len(ips)            # one round: the clock advances 10 s per reading
+    if implementation == "bash":
+        stub(world.bindir, "sleep", "exit 0")
+        stub(world.bindir, "date", 'if [ "$1" = +%%s ]; then wc -c < "%s"; printf 0123456789 >> "%s"; else echo 0; fi'
+             % ((world.tmp / "clock",) * 2))
+        (world.tmp / "clock").write_text("")
+        res = subprocess.run(["bash", "-c", 'source ./firmae.config; CHECK_TIMEOUT=$1; shift; check_network "$@" false',
+                              "_", str(timeout), IID] + ips, cwd=str(world.root), capture_output=True, text=True,
+                             timeout=60)
+        assert res.returncode == 0, res.stderr
+        got = res.stdout.split()
+        got = (got[0], got[1] == "true", got[2] == "true")
+    else:
+        r = check.check_network(ips, timeout, lambda ip: check.guest_device(world.prefix, ip),
+                                lambda: bool(procutil.qemu_pids(str(world.root / "scratch"), IID)),
+                                clock=FakeClock())
+        got = (r.ip, r.ping, r.web)
+    calls = world.netlog.read_text().splitlines() if world.netlog.exists() else []
+
+    def line(probe):
+        i = int(probe[1])
+        dev = names["vlan"] if devices == "vlan" else "%s%d" % (world.prefix, i)
+        return {"h": CURL + "--interface if!%s http://%s" % (dev, ips[i]),
+                "s": CURL + "--interface if!%s %shttps://%s" % (dev, HTTPS, ips[i]),
+                "p": "ping -c 1 -I %s %s" % (dev, ips[i])}[probe[0]]
+    assert calls == [line(p) for p in probes] and got == result
+
+
+def test_tap_prefix_is_the_one_of_firmae_config(world, tmp_path):
+    link = tmp_path / "link"
+    link.symlink_to(world.root)
+    for root in (world.root, link):
+        for iid in ("5", "17"):
+            res = subprocess.run(["bash", "-c", 'source ./firmae.config; tap_prefix "$1"', "_", iid], cwd=str(root),
+                                 capture_output=True, text=True, timeout=60)
+            assert res.stdout == check.tap_prefix(str(root), iid) and len(res.stdout) == 9
+
+
+def test_curl_options_are_the_ones_of_firmae_config(repo_root):
+    res = subprocess.run(["bash", "-c", 'source ./firmae.config; printf "%s\\n" "${CURL_PROBE[@]}" -- "${CURL_HTTPS[@]}"'],
+                         cwd=str(repo_root), capture_output=True, text=True, timeout=60)
+    probe, https = (part.split("\n") for part in res.stdout.strip().split("\n--\n"))
+    assert check.curl("http://u") == probe + ["http://u"]
+    assert check.curl("https://u") == probe + https + ["https://u"]
+    assert check.curl("https://u", "d") == probe + ["--interface", "if!d"] + https + ["https://u"]
+
+
+@pytest.mark.parametrize("tls10", [False, True])
+def test_https_with_a_self_signed_certificate_answers(tmp_path, tls10):
+    """The real curl: a device has a certificate of its own and perhaps only TLS 1.0."""
+    import http.server
+    import ssl
+    import threading
+    if not shutil.which("curl") or not shutil.which("openssl"):
+        pytest.skip("curl and openssl needed")
+    key, cert = str(tmp_path / "key"), str(tmp_path / "cert")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "2",
+                    "-subj", "/CN=router"], check=True, capture_output=True, timeout=60)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    if tls10:
+        ctx.set_ciphers("AES128-SHA:@SECLEVEL=0")
+        ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1
+    server = http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    server.RequestHandlerClass.log_message = lambda *a: None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        assert check.probe(check.curl("https://127.0.0.1:%d/" % server.server_port))
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_probe_loop_is_bounded_by_check_timeout(world):

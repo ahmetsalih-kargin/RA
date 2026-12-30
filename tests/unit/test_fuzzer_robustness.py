@@ -3,6 +3,7 @@ hostile firmware content and guest-written logs (no network, no emulation)."""
 
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -18,6 +19,11 @@ pytest.importorskip("bs4")
 pytest.importorskip("requests")
 fuzzer = pytest.importorskip("fuzzer")
 login = pytest.importorskip("login")
+
+
+@pytest.fixture(autouse=True)
+def new_step(monkeypatch):
+    monkeypatch.setattr(fuzzer, "STATE", fuzzer.StepState())
 
 
 # ---------------------------------------------------------------- comments
@@ -92,7 +98,7 @@ def test_main_ignores_index_equal_to_dummy_length(monkeypatch, capsys):
     monkeypatch.setattr(fuzzer, "clear_image", lambda: None)
     monkeypatch.setattr(fuzzer, "send_dummy", lambda *a: dummy)
     monkeypatch.setattr(fuzzer.time, "sleep", lambda s: None)
-    monkeypatch.setattr(fuzzer, "get_execve_log", lambda n: [0, 2, 99, 1])
+    monkeypatch.setattr(fuzzer, "get_execve_log", lambda n, last: [0, 2, 99, 1])
     monkeypatch.setattr(fuzzer, "fuzz", fuzzed.append)
     fuzzer.main()
     assert fuzzed == [dummy[0], dummy[1]]
@@ -149,6 +155,8 @@ class Web:
 
 @pytest.fixture
 def guest(monkeypatch):
+    if not hasattr(signal, "SIGALRM"):
+        pytest.skip("needs POSIX signals")
     web = Web()
     monkeypatch.setattr(fuzzer, "TARGET", "127.0.0.1", raising=False)
     yield web
@@ -279,6 +287,8 @@ class FakeSock:
 
 @pytest.fixture
 def fake_socket(monkeypatch):
+    if not hasattr(signal, "SIGALRM"):
+        pytest.skip("needs POSIX signals")
     FakeSock.instances = []
     FakeSock.fail = False
     ns = type("S", (), {"socket": FakeSock, "AF_INET": 2, "SOCK_STREAM": 1, "SOCK_DGRAM": 2})
@@ -432,15 +442,27 @@ class TestAnalysesAll:
         assert res.returncode == 0, res.stderr
         assert (log / "result").read_text() == result + "\n"
 
-    def test_interrupted_analysis_leaves_no_result_of_an_earlier_run(self, tmp_path):
+    def test_interrupted_analysis_leaves_no_result_of_an_earlier_run(self, tmp_path, monkeypatch):
         w = self._setup(tmp_path, rsf="exit 0")
         log = tmp_path / "scratch" / "5" / "analysis_log"
         log.mkdir(parents=True)
         (log / "result").write_text("true\n")
-        (w / "nmap.sh").write_text("#!/bin/bash\nkill -KILL $PPID\n")
+        (tmp_path / "write_pid").write_text('echo $$ > "%s/pid"; unset BASH_ENV\n' % tmp_path)
+        monkeypatch.setenv("BASH_ENV", str(tmp_path / "write_pid"))
+        (w / "nmap.sh").write_text('#!/bin/bash\nkill -KILL "$(cat "%s/pid")"\n' % tmp_path)
         res, _ = self._run(w, tmp_path)
         assert res.returncode != 0
         assert not (log / "result").exists()
+
+    def test_the_tools_get_no_proxy(self, tmp_path, monkeypatch):
+        """RouterSploit would send its requests there, past the rule for the guest's interface."""
+        names = ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+        for name in names:
+            monkeypatch.setenv(name, "http://192.0.2.99:3128")
+        w = self._setup(tmp_path, rsf="env")
+        _, log = self._run(w, tmp_path)
+        env = [line.partition("=")[0] for line in (log / "rsf").read_text().splitlines()]
+        assert "PATH" in env and not set(names) & set(env)
 
     @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores the read-only mode")
     def test_rsf_runs_in_a_writable_directory(self, tmp_path):

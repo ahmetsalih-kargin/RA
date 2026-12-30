@@ -8,7 +8,8 @@ makeNetwork.py runs it once per init candidate (from the FirmAE directory),
 ignores its exit status and reads only scratch/<IID>/web. It starts
 scratch/<IID>/run.sh in the background (output: scratch/<IID>/emulation.log),
 waits until the guest answers on its web port (TAP mode: the guest addresses in
-ip.N, with ping; DHCP / user-network mode: only the loopback ports recorded in
+ip.N, with ping, only through this image's TAP device and only while its QEMU
+runs; DHCP / user-network mode: only the loopback ports recorded in
 scratch/<IID>/hostfwd, and only while this image's QEMU owns them), records the
 result and stops exactly this image's emulation again.
 
@@ -28,6 +29,7 @@ must be IPv4 addresses. Results are written without following symlinks.
 """
 
 import errno
+import hashlib
 import ipaddress
 import os
 import re
@@ -54,6 +56,10 @@ SIGNAL_EXIT = {signal.SIGINT: 130, signal.SIGTERM: 143, signal.SIGHUP: 129}
 
 INITIAL_WAIT = 10          # `sleep 10` after starting run.sh, and again in each check
 CURL_MAX_TIME = "2"
+# HTTPS: only an answer counts, nothing is sent, so a self-signed certificate
+# will do; old devices know only TLS 1.0 or ciphers that OpenSSL refuses by
+# default (CURL_HTTPS in firmae.config)
+CURL_HTTPS = ["--insecure", "--tlsv1.0", "--ciphers", "DEFAULT@SECLEVEL=0"]
 PROBE_TIMEOUT = 30         # safety net only: curl stops after 2 s, `ping -c 1` after ~10 s
 RUN_SH_WAIT = 30           # wait_for_exit ${RUN_PID} 30
 ENDED_EARLY = "ended_early"
@@ -138,12 +144,36 @@ def probe(argv):
         return False
 
 
-def curl_tap(url):
-    return ["curl", "--max-time", CURL_MAX_TIME, "--output", "/dev/null", "--silent", url]
+def curl(url, device=None):
+    """CURL_PROBE of firmae.config. --noproxy: the error page of a proxy from the
+    environment is not the guest's answer. if!: `device` is never taken for a
+    host name, should it be gone by now."""
+    return (["curl", "--noproxy", "*", "--max-time", CURL_MAX_TIME, "--output", "/dev/null", "--silent"]
+            + (["--interface", "if!" + device] if device else [])
+            + (CURL_HTTPS if url.startswith("https:") else []) + [url])
 
 
-def curl_hostfwd(url):
-    return ["curl", "--noproxy", "*", "--max-time", CURL_MAX_TIME, "--output", "/dev/null", "--silent", url]
+# ---------------------------------------------------------------- the guest's TAP device
+
+def tap_prefix(firmae_dir, iid):
+    """tap_prefix of firmae.config: the names of the image's TAP devices start with it."""
+    return "f" + hashlib.sha256(os.fsencode("%s/%s" % (os.path.realpath(firmae_dir), iid))).hexdigest()[:8]
+
+
+def guest_device(prefix, ip):
+    """guest_device of firmae.config: the TAP device (or the VLAN on it) that has
+    the guest with this address at its other end; None while there is none."""
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=PROBE_TIMEOUT).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.decode("ascii", "replace").splitlines():
+        f = line.split()        # <n>: <device> inet <address> peer <address>/32 ...
+        if (len(f) > 5 and f[4] == "peer" and f[5].split("/")[0] == ip
+                and re.fullmatch(prefix + r"[0-9](\.[0-9]+)?", f[1])):
+            return f[1]
+    return None
 
 
 # ---------------------------------------------------------------- the two checks
@@ -151,10 +181,15 @@ def curl_hostfwd(url):
 _DEFAULT = object()
 
 
-def check_network(ips, check_timeout, max_ips=config.DEFAULT_CHECK_MAX_IPS, clock=None, run=probe,
-                  is_local=_DEFAULT, alive=None):
+def check_network(ips, check_timeout, device, running, max_ips=config.DEFAULT_CHECK_MAX_IPS, clock=None,
+                  run=probe, is_local=_DEFAULT, alive=None):
     """check_network of firmae.config (TAP mode): up to `check_timeout` s for a
     web answer from one of the first `max_ips` addresses, pinging them too.
+    A device in the host's network or another image can have the same address:
+    the probes are bound to device(ip), this image's TAP (None: not there, no
+    probe), and an answer counts only if its QEMU runs (running()) before and
+    after it. The first web answer ends the check: another address, which
+    perhaps only answers ping, must not replace that one.
     An address that is assigned to this host when it is to be probed
     (is_local, default local_address_check(); None: no such check) is skipped
     with a warning: the answer would come from the host, not from the guest.
@@ -186,16 +221,17 @@ def check_network(ips, check_timeout, max_ips=config.DEFAULT_CHECK_MAX_IPS, cloc
         for ip in ips:
             if alive is not None and not alive():
                 return r
-            if not local(ip):
-                if run(curl_tap("http://%s" % ip)) or run(curl_tap("https://%s" % ip)):
+            dev = None if local(ip) else device(ip)
+            if dev and running():
+                if (run(curl("http://%s" % ip, dev)) or run(curl("https://%s" % ip, dev))) and running():
                     t_end = clock.precise()
-                    if not r.web:
-                        r.web_time = elapsed(t_end, t_start)
+                    r.web_time = elapsed(t_end, t_start)
                     if not r.ping:
                         r.ping_time = r.web_time
                     r.ping = r.web = True
                     r.ip = ip
-                if run(["ping", "-c", "1", ip]):
+                    return r
+                if run(["ping", "-c", "1", "-I", dev, ip]) and running():
                     t_end = clock.precise()
                     if not r.ping:
                         r.ping_time = elapsed(t_end, t_start)
@@ -206,8 +242,6 @@ def check_network(ips, check_timeout, max_ips=config.DEFAULT_CHECK_MAX_IPS, cloc
             current = clock.now()
             if not current <= start + check_timeout:
                 break
-        if r.web:
-            break
     return r
 
 
@@ -233,9 +267,9 @@ def check_hostfwd(scratch_dir, iid, http, https, check_timeout, run_alive=None, 
             break
         port = None
         if state == "running":
-            if http is not None and run(curl_hostfwd("http://127.0.0.1:%d" % http)):
+            if http is not None and run(curl("http://127.0.0.1:%d" % http)):
                 port = http
-            elif https is not None and run(curl_hostfwd("https://127.0.0.1:%d" % https)):
+            elif https is not None and run(curl("https://127.0.0.1:%d" % https)):
                 port = https
         if port is not None:
             t_end = clock.precise()
@@ -555,8 +589,10 @@ def _check(cfg, iid, work, dfd, ctx):
     else:
         ips = guest_ips(dfd, ip_count(dfd, cfg.CHECK_MAX_IPS))
         _say("[*] Waiting web service... from %s: terminating after %d secs..." % (" ".join(ips), cfg.CHECK_TIMEOUT))
-        r = check_network(ips, cfg.CHECK_TIMEOUT, cfg.CHECK_MAX_IPS, clock=ctx.clock,
-                          alive=ctx.emulating)
+        prefix = tap_prefix(cfg.FIRMAE_DIR, iid)
+        r = check_network(ips, cfg.CHECK_TIMEOUT, lambda ip: guest_device(prefix, ip),
+                          lambda: bool(procutil.qemu_pids(cfg.SCRATCH_DIR, iid)), cfg.CHECK_MAX_IPS,
+                          clock=ctx.clock, alive=ctx.emulating)
 
     results = []
     if r.ping:

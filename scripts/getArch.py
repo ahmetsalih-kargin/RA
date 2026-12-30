@@ -23,6 +23,7 @@ archMap = {
     "MIPS64": "mips64",
     "MIPS": "mips",
     "ARM64": "arm64",
+    "aarch64": "arm64",     # `file` says "ARM aarch64": must come before "ARM"
     "ARM": "arm",
     "Intel 80386": "intel",
     "x86-64": "intel64",
@@ -31,6 +32,8 @@ archMap = {
 }
 
 endMap = {"LSB": "el", "MSB": "eb"}
+
+SUPPORTED = ("armel", "mipseb", "mipsel")       # firmae.config.VALID_ARCHS
 
 # Members whose type is worth checking, in the order the tar lists them.
 HEAD_BYTES = 1 << 20     # `file` needs only the header; never copy a whole 500 MB member
@@ -82,21 +85,36 @@ def file_type_of(tar, member, workdir):
 
 
 def detect(tar_path):
-    """Return (archend, filetype, all_member_names). archend is None if unknown."""
+    """Return (archend, filetype, all_member_names). archend is None if unknown.
+
+    The first candidate with an architecture decides, except a 64-bit ARM one:
+    devices with such a kernel often have mostly 32-bit programs, which can be
+    emulated. It counts only if no candidate of a supported architecture follows."""
     names = []
+    arm64 = None
+    checked = set()
     with tarfile.open(tar_path, "r") as tar, tempfile.TemporaryDirectory(prefix="firmae-arch-") as workdir:
         members = tar.getmembers()
         names = [m.name for m in members]
         for member in members:
             if not is_candidate(member.name):
                 continue
+            # a hard link has the content of its target; reading that again means
+            # unpacking the tarball from the start, for every applet of a busybox
+            if member.islnk() and member.linkname in checked:
+                continue
+            checked.add(member.linkname if member.islnk() else member.name)
             filetype = file_type_of(tar, member, workdir)
             if filetype is None:
                 continue
             arch, endian = getArch(filetype), getEndian(filetype)
-            if arch and endian:
+            if not (arch and endian):
+                continue
+            if arch == "arm64":
+                arm64 = arm64 or (arch + endian, filetype, names)
+            elif arm64 is None or arch + endian in SUPPORTED:
                 return arch + endian, filetype, names
-    return None, None, names
+    return arm64 or (None, None, names)
 
 
 def iid_from_path(tar_path):

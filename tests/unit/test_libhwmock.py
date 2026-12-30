@@ -264,6 +264,9 @@ def test_i2c(world):
     assert rv(out, "smb_i2cblock_33") == (-1, EINVAL)
     assert rv(out, "smb_write") == (0, 0) and out["smb_write.v"] == "0x11"
     assert rv(out, "smb_quick") == (0, 0)
+    assert rv(out, "smb_write_byte") == (0, 0)
+    assert rv(out, "smb_write_byte_badptr") == (0, 0)      # the kernel does not look at it
+    assert rv(out, "smb_write_nulldata") == (-1, EINVAL)
     assert rv(out, "smb_nulldata") == (-1, EINVAL)
     assert rv(out, "smb_badsize") == (-1, EINVAL)
     assert rv(out, "smb_badrw") == (-1, EINVAL)
@@ -694,6 +697,40 @@ def test_mips_syscalls_reload_v0_right_before_syscall(cross_built, arch):
         op, args = insns[i - 1]
         assert (op == "li" and re.match(r"^v0,\d+$", args)) or \
                (op == "addiu" and re.match(r"^v0,zero,\d+$", args)), (i, insns[i - 1])
+
+
+@pytest.mark.parametrize("arch", sorted(CROSS))
+def test_spi_buffer_addresses_on_32_bit(tmp_path, arch):
+    """gcc sign-extends a pointer cast to __u64: a stack buffer at 0xbe...... has
+    the upper half set. Nothing runs here: the compiler folds the calls, and
+    rejects the file if one of the answers is wrong."""
+    cc = shutil.which(CROSS[arch])
+    if cc is None:
+        pytest.skip("%s missing" % CROSS[arch])
+    src = tmp_path / "xfer.c"
+    src.write_text("""
+        #include "hwmock.c"
+        extern void wrong_answer(void) __attribute__((error("wrong answer")));
+        static inline __attribute__((always_inline)) void check(uint64_t address, uintptr_t want, int ok)
+        {
+            uint8_t *p;
+            if (!xfer_ptr(address, &p) != !ok || (ok && (uintptr_t)p != want))
+                wrong_answer();
+        }
+        void checks(void)
+        {
+            check(0xffffffffbe801000ull, 0xbe801000u, 1);
+            check(0xbe801000ull, 0xbe801000u, 1);
+            check(0x00412000ull, 0x00412000u, 1);
+            check(0, 0, 1);
+            check(0x1be801000ull, 0, 0);
+            check(0xffffffff00412000ull, 0, 0);
+        }
+    """)
+    flags = ["-marm", "-march=armv6", "-mfloat-abi=soft"] if arch == "armel" else ["-mabi=32", "-march=mips1", "-mfp32"]
+    res = subprocess.run([cc, "-std=gnu99", "-O2", "-ffreestanding", "-fno-builtin", "-I", SRC, "-c", str(src),
+                          "-o", str(tmp_path / "xfer.o")] + flags, capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr
 
 
 @pytest.mark.parametrize("arch", sorted(CROSS))

@@ -13,12 +13,12 @@ class State:
         return os.path.join(self.dir, name)
 
     def write(self, name, value):
-        with open(self.path(name), "w") as f:
+        with open(self.path(name), "w", encoding="utf-8", errors="backslashreplace") as f:
             f.write("%s\n" % value)
 
     def read(self, name, default=None):
         try:
-            with open(self.path(name)) as f:
+            with open(self.path(name), encoding="utf-8", errors="replace") as f:
                 return f.read().strip()
         except FileNotFoundError:
             return default

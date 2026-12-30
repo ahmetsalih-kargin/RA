@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import os
 import tarfile
 
 import pytest
@@ -219,3 +220,99 @@ def test_nul_and_overlong_names_are_stored(tmp_path, monkeypatch):
         assert len(stored.encode()) <= tar2db.MAX_NAME_BYTES
         head, digest = stored.split("...sha256:")
         assert ("/" + name).startswith(head) and digest == hashlib.sha256(("/" + name).encode()).hexdigest()
+
+
+# ---------------------------------------------------------------- the object links refer to
+
+class TableDB(DB):
+    """object with its UNIQUE hash, its sequence and rollback (the sequence is not
+    rolled back), and object_to_image with its foreign key and UNIQUE key."""
+
+    def __init__(self, objects=(), links=()):
+        super().__init__()
+        self.objects, self.rows = dict(objects), {(o, i, n): r for o, i, n, r in links}
+        self.seq = max(self.objects.values(), default=0)
+        self.saved = dict(self.objects), dict(self.rows)
+
+    def cursor(self):
+        return TableCur(self)
+
+    def commit(self):
+        super().commit()
+        self.saved = dict(self.objects), dict(self.rows)
+
+    def rollback(self):
+        super().rollback()
+        self.objects, self.rows = map(dict, self.saved)
+
+
+class TableCur(Cur):
+    def execute(self, sql, params=None):
+        super().execute(sql, params)
+        db = self.db
+        if "SELECT id,hash" in sql:
+            self.rows = [(db.objects[h], h) for h in params["hashes"] if h in db.objects]
+        elif "INSERT INTO object (" in sql:
+            db.seq += 1
+            self.rows = [] if params["hash"] in db.objects else [(db.seq,)]
+            db.objects.setdefault(params["hash"], db.seq)
+        elif "DELETE FROM object_to_image" in sql:
+            assert "iid = %(iid)s AND NOT regular_file AND oid <> %(oid)s" in sql
+            db.rows = {(o, i, n): r for (o, i, n), r in db.rows.items()
+                       if not (i == params["iid"] and not r and o != params["oid"])}
+
+    def executemany(self, sql, seq):
+        seq = list(seq)
+        super().executemany(sql, seq)
+        for r in seq:
+            if r["oid"] not in self.db.objects.values():
+                raise RuntimeError("violates foreign key constraint: oid %r" % r["oid"])
+            self.db.rows.setdefault((r["oid"], r["iid"], r["filename"]), r["regular_file"])
+
+
+def _import(db, path, monkeypatch):
+    monkeypatch.setattr(tar2db.psycopg2, "connect", lambda **kw: db)
+    monkeypatch.setattr("sys.argv", ["tar2db.py", "-f", str(path)])
+    return tar2db.main()
+
+
+def test_links_work_after_the_first_import_was_rolled_back(tmp_path, monkeypatch, capsys):
+    """Links referred to object 1, which then never exists: every firmware with a
+    link failed at this step from then on."""
+    p = tmp_path / "5.tar.gz"
+    make_tar(p)
+    db = TableDB()
+    with monkeypatch.context() as m:
+        m.setattr(tar2db, "insertObjectToImage", lambda *a: 1 / 0)       # e.g. Ctrl-C after the objects
+        assert _import(db, p, monkeypatch) == 1
+    assert db.objects == {} and db.seq == 2
+    assert _import(db, p, monkeypatch) == 0, capsys.readouterr().err
+    links = [k for k, regular in db.rows.items() if not regular]
+    assert links == [(db.objects[tar2db.LINK_HASH], 5, "/l")]
+    # the next image uses the same object
+    os.rename(str(p), str(tmp_path / "6.tar.gz"))
+    assert _import(db, tmp_path / "6.tar.gz", monkeypatch) == 0
+    assert sorted(n for (o, i, n), r in db.rows.items() if i == 6) == ["/a", "/b", "/c", "/l"]
+    assert len(db.objects) == 3
+
+
+def test_links_of_an_earlier_version_are_not_doubled(tmp_path, monkeypatch, capsys):
+    p = tmp_path / "5.tar.gz"
+    make_tar(p)
+    same = hashlib.md5(b"same").hexdigest()
+    old = [(1, 5, "/a", True), (1, 5, "/l", False), (1, 4, "/other", False)]
+    db = TableDB({same: 1}, old)
+    for _ in range(2):
+        assert _import(db, p, monkeypatch) == 0, capsys.readouterr().err
+        assert sorted((i, n, r) for (o, i, n), r in db.rows.items()) == [
+            (4, "/other", False), (5, "/a", True), (5, "/b", True), (5, "/c", True), (5, "/l", False)]
+    assert (1, 4, "/other") in db.rows            # another image's rows are left alone
+
+
+def test_an_image_without_links_needs_no_link_object(tmp_path, monkeypatch):
+    p = tmp_path / "5.tar.gz"
+    with tarfile.open(str(p), "w:gz") as t:
+        _add(t, "./a")
+    db = TableDB()
+    assert _import(db, p, monkeypatch) == 0
+    assert tar2db.LINK_HASH not in db.objects and len(db.rows) == 1

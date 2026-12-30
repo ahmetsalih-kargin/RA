@@ -20,8 +20,8 @@ For each dedicated worker the pipeline
      FIRMAE_EXTRACT_TMP, default /var/tmp/firmae-extract; owned by root, not
      group/other writable, never a symlink):
         W        root:<gid> 0750   (the user can neither rename nor add entries)
-        W/in     root:<gid> 0750   copy of the firmware (same basename, same
-                                   content: same md5 / image row)
+        W/in     root:<gid> 0750   copy of the firmware (same content: same md5 /
+                                   image row; same basename if it is printable)
         W/bin    root:<gid> 0750   copy of extractor.py and done.list
         W/kernel-version           root-owned, group-writable report for -nf
         W/out    user:<gid> 0700   extractor output (<IID>.tar.gz / .kernel)
@@ -30,13 +30,15 @@ For each dedicated worker the pipeline
      All runs share the user's uid, so before that: lock_runs() flocks the
      base directory (one extraction as the user at a time; BUSY after
      LOCK_WAIT) and kill_user() SIGKILLs whatever of the user still runs;
-  3. runs `[unshare --pid --fork --kill-child --] setpriv --reuid --regid
+  3. runs `[unshare --ipc --pid --fork --kill-child --] setpriv --reuid --regid
      --init-groups --no-new-privs -- python3 W/bin/extractor.py ...` with an
      explicit environment (PATH, locale, HOME, TMPDIR, USER, LOGNAME). The
      parent reserves the image ID in PostgreSQL before launch. The worker
      loads a seccomp filter before parsing firmware. In its own PID namespace (when unshare supports
      it, probed once) everything the extractor started dies with it, also
-     processes that called setsid();
+     processes that called setsid(); in its own IPC namespace so does the System V
+     shared memory it made, which no memory limit counts. The memory of each of
+     its processes is limited (memory_limit_mib);
   4. kill_user() again (nothing may write into W/out while root reads it), then
      collect(): only the name root expects (<IID>.tar.gz for -nk, <IID>.kernel
      for -nf, using the ID registered for the staged firmware); it must
@@ -52,7 +54,7 @@ Use a dedicated account because cleanup stops processes owned by that UID.
 """
 
 import collections
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import fcntl
 import gzip
 import os
@@ -73,6 +75,16 @@ ENV_BASE = "FIRMAE_EXTRACT_TMP"
 DEFAULT_BASE = "/var/tmp/firmae-extract"
 ENV_SIZE = "FIRMAE_EXTRACT_TMP_MIB"
 DEFAULT_SIZE_MIB = 1024
+# Memory of the worker and of each tool it starts. binwalk unpacks LZMA and zlib in
+# memory: a few KB can become gigabytes. Python needs up to twice the size of what it
+# unpacks, and nothing larger than the workspace can be stored: twice
+# DEFAULT_SIZE_MIB. unsquashfs, sasquatch and 7z needed less than 80 MiB
+# for a 23 MB squashfs.
+ENV_MEM = "FIRMAE_EXTRACT_MEM_MIB"
+DEFAULT_MEM_MIB = 2 * DEFAULT_SIZE_MIB
+MIN_DEFAULT_MEM_MIB = 512    # on a small host the default is half of its memory, but not less
+MIN_MEM_MIB, MAX_MEM_MIB = 256, 65536        # of the setting
+EXIT_MEMORY = 4              # of extractor.py: nothing found, and the limit was reached
 
 # setpriv is searched only here, never in root's PATH
 SAFE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -97,6 +109,10 @@ class ExtractUserError(Exception):
     """Configuration or workspace error; the pipeline turns it into ExitCode.EXTRACTION."""
 
 
+class ExtractBusy(ExtractUserError):
+    """Another run's extraction did not end in time."""
+
+
 class TarballError(ExtractUserError):
     """The tarball handed back by the unprivileged extractor was refused."""
 
@@ -110,6 +126,26 @@ def requested_user(environ=None):
 
 def base_dir(environ=None):
     return (os.environ if environ is None else environ).get(ENV_BASE, "").strip() or DEFAULT_BASE
+
+
+def _host_memory_mib():
+    size = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    try:                         # a container: FIRMAE_DOCKER_MEMORY
+        with open("/sys/fs/cgroup/memory.max") as f:
+            size = min(size, int(f.read()))
+    except (OSError, ValueError):       # no such file, or "max"
+        pass
+    return size >> 20
+
+
+def memory_limit_mib(environ=None):
+    """FIRMAE_EXTRACT_MEM_MIB, or the default for this host."""
+    raw = (os.environ if environ is None else environ).get(ENV_MEM, "").strip()
+    if not raw:
+        return max(MIN_DEFAULT_MEM_MIB, min(DEFAULT_MEM_MIB, _host_memory_mib() // 2))
+    if not (raw.isascii() and raw.isdigit() and len(raw) <= 5 and MIN_MEM_MIB <= int(raw) <= MAX_MEM_MIB):
+        raise ExtractUserError("%s must be between %d and %d MiB" % (ENV_MEM, MIN_MEM_MIB, MAX_MEM_MIB))
+    return int(raw)
 
 
 def lookup(name):
@@ -140,7 +176,7 @@ def find_setpriv():
 
 
 def command(setpriv, ident, argv, pidns=()):
-    """[unshare --pid --fork --kill-child --] setpriv ... -- argv. In its own PID
+    """[unshare ... --pid --fork --kill-child --] setpriv ... -- argv. In its own PID
     namespace the extractor is pid 1: when it exits (or is killed on a timeout,
     via --kill-child) the kernel kills every process it left, also those that
     left the process group with setsid()."""
@@ -157,19 +193,22 @@ _PIDNS = []                  # cached probe result: [] not probed, [prefix] prob
 
 def pid_namespace_prefix():
     """The unshare prefix when `unshare --pid --fork --kill-child` works here
-    (util-linux >= 2.32, CAP_SYS_ADMIN: root, also --privileged Docker); else []
-    (the uid-wide kill below still runs before and after every extraction)."""
+    (util-linux >= 2.32, CAP_SYS_ADMIN: root, also --privileged Docker), with --ipc
+    unless the kernel has no IPC namespaces; else [] (the uid-wide kill below still
+    runs before and after every extraction)."""
     if not _PIDNS:
         prefix = []
         unshare = shutil.which("unshare", path=SAFE_PATH)
-        if unshare:
-            argv = [unshare, "--pid", "--fork", "--kill-child", "--"]
+        for ipc in (["--ipc"], []) if unshare else ():
+            argv = [unshare] + ipc + ["--pid", "--fork", "--kill-child", "--"]
             try:
                 ok = subprocess.run(argv + ["true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, timeout=20).returncode == 0
             except Exception:              # OSError, TimeoutExpired
                 ok = False
-            prefix = argv if ok else []
+            if ok:
+                prefix = argv
+                break
         _PIDNS.append(prefix)
     return list(_PIDNS[0])
 
@@ -178,7 +217,8 @@ def lock_runs(base, wait=None, clock=time.monotonic, sleep=time.sleep):
     """flock the base directory: one extraction as the extract user at a time
     (all runs share its uid: a second run's workspace would be reachable by the
     first run's processes, and the kill below would hit the other run). Returns
-    the fd (closing it releases the lock); raises ExtractUserError after `wait`."""
+    the fd (closing it releases the lock); raises ExtractBusy after `wait`,
+    ExtractUserError when the directory cannot be used."""
     wait = LOCK_WAIT if wait is None else wait
     fd = _open_base(base)
     deadline = clock() + wait
@@ -189,8 +229,8 @@ def lock_runs(base, wait=None, clock=time.monotonic, sleep=time.sleep):
         except BlockingIOError:
             if clock() >= deadline:
                 os.close(fd)
-                raise ExtractUserError("another extraction as %s holds %s for more than %ds"
-                                       % (ENV_USER, base, wait))
+                raise ExtractBusy("another extraction as %s holds %s for more than %ds"
+                                  % (ENV_USER, base, wait))
             sleep(1)
         except OSError as e:
             os.close(fd)
@@ -330,7 +370,8 @@ def bounded_storage(base):
             try:
                 _mount_tool("umount", "--", path)
             except Exception as e:
-                sys.stderr.write("firmae: extraction workspace left mounted: %s\n" % e)
+                with suppress(OSError):      # nobody reads it any more
+                    sys.stderr.write("firmae: extraction workspace left mounted: %s\n" % e)
             raise
         _mount_tool("umount", "--", path)
     finally:
@@ -392,11 +433,13 @@ class Workspace:
         return os.path.join(dirpath, name)
 
     def stage_firmware(self, src):
-        """Copy of the firmware under its own basename (the database stores the
-        basename and the md5 of the content; both stay the same)."""
+        """Copy of the firmware under its own basename. In a name that is not UTF-8
+        or has control characters "_" replaces those: the worker and the tools
+        print it (the database row was made with the original name)."""
         name = os.path.basename(src)
         if name in ("", ".", ".."):
             raise ExtractUserError("invalid firmware file name %r" % src)
+        name = "".join(c if c.isprintable() else "_" for c in name)
         with open(src, "rb") as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 raise ExtractUserError("%s is not a regular file" % src)
@@ -591,7 +634,7 @@ def _member_kind(m):
     if m.issym() or m.islnk() or m.isfifo():
         return "o"
     if m.ischr() or m.isblk():
-        raise TarballError("device member %r from the unprivileged extractor" % m.name[:80])
+        return "device"
     raise TarballError("member %r of unsupported type %r" % (m.name[:80], m.type))
 
 
@@ -635,12 +678,14 @@ def normalise_tarball(src, dst, deadline=None, max_members=None):
       * carries none of the input's pax headers (rebuilt from the fields);
       * refuses (TarballError): absolute names, '..', duplicates, members below
         a non-directory, a non-directory replacing a directory, hard links to
-        anything but an earlier regular member, devices, sparse and unknown
+        anything but an earlier regular member, sparse and unknown
         types, more than MAX_MEMBERS members, more than MAX_STREAM_BYTES of
         decompressed stream, oversized headers (firmae.hwprofile's bounded
-        reader) and the deadline.
+        reader) and the deadline;
+      * leaves devices out: anybody can make a character device 0:0 (an overlayfs
+        whiteout) with mknod, no other one (fixImage.sh makes the usual ones).
 
-    Returns the number of members."""
+    Returns the number of members read."""
     limit = MAX_MEMBERS if max_members is None else max_members
     if deadline is None:
         deadline = time.monotonic() + NORMALISE_TIMEOUT
@@ -670,6 +715,9 @@ def normalise_tarball(src, dst, deadline=None, max_members=None):
                 raise TarballError("more than %d members" % limit)
             kind = _member_kind(m)
             key = _key(m.name)
+            if kind == "device":
+                paths.add(key, "o")         # nothing may be below it or have its name
+                continue
             t = _normalised(m, kind, paths)
             paths.add(key, kind)
             if kind == "r":

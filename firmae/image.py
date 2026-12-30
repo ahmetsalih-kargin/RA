@@ -931,6 +931,30 @@ def as_bool(name, value):
     return value == "true"
 
 
+def fetch_tarball(src, tarball):
+    """images/<IID>.tar.gz -> scratch/<IID>/, whole or not at all. The copy gets
+    its name only when it is complete: one cut short (full disk, Ctrl-C, SIGKILL)
+    was taken for the tarball by every later run. For the same reason a copy that
+    is already there (older versions wrote it in place) counts only when images/
+    has none."""
+    part = tarball + ".part"            # fixed name: the next run removes what a killed one left
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(part)
+    if not os.path.exists(src):
+        return os.path.exists(tarball)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tarball)              # before copying: the disk may be full because of it
+    try:
+        with open(src, "rb") as inp, os.fdopen(os.open(part, _NEW_FILE, 0o644), "wb") as out:
+            shutil.copyfileobj(inp, out, 1 << 20)
+        os.replace(part, tarball)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(part)
+        raise
+    return True
+
+
 def build(cfg, iid, arch, root):
     """Everything makeImage.sh did after its argument and root checks."""
     firmae_etc = as_bool("FIRMAE_ETC", cfg.FIRMAE_ETC)
@@ -954,11 +978,8 @@ def build(cfg, iid, arch, root):
     if rc != 0:
         raise ImageError("Error: secure_workdir failed (exit %d)" % rc, _exit_code(rc))
     tarball = "%s/%s.tar.gz" % (work_dir, iid)
-    if not os.path.exists(tarball):
-        src = "%s/%s.tar.gz" % (cfg.TARBALL_DIR, iid)
-        if not os.path.exists(src):
-            raise ImageError("Error: Cannot find tarball of root filesystem for %s!" % iid)
-        shutil.copyfile(src, tarball)
+    if not fetch_tarball("%s/%s.tar.gz" % (cfg.TARBALL_DIR, iid), tarball):
+        raise ImageError("Error: Cannot find tarball of root filesystem for %s!" % iid)
 
     say("----Creating QEMU Image----")
     check(["qemu-img", "create", "-f", "raw", image, IMAGE_SIZE], T_SHORT)

@@ -119,8 +119,10 @@ def test_input_pax_headers_do_not_survive():
     ([member("/etc/passwd", data=b"x")], "absolute"),
     ([member("../x", data=b"x")], "'..'"),
     ([member("./a/../../x", data=b"x")], "'..'"),
-    ([member("./dev/sda", "chr")], "device"),
-    ([member("./dev/mtd0", "blk")], "device"),
+    ([member("./a", "chr"), member("./a", data=b"x")], "duplicate"),
+    ([member("./a", "chr"), member("./a/b", data=b"x")], "below the non-directory"),
+    ([member("./a", "chr"), member("./b", "hard", linkname="./a")], "not an earlier regular file"),
+    ([member("../dev/sda", "blk")], "'..'"),
     ([member("./a", data=b"1"), member("a", data=b"2")], "duplicate"),
     ([member("./l", "sym", linkname="/etc"), member("./l/passwd", data=b"x")], "below the non-directory"),
     ([member("./d/f", data=b"x"), member("./d", "sym", linkname="/etc")], "replaces a directory"),
@@ -133,6 +135,16 @@ def test_input_pax_headers_do_not_survive():
 def test_hostile_members_are_refused(members, what):
     with pytest.raises(eu.TarballError, match=what.replace("(", r"\(")):
         normalise(make_tgz(members))
+
+
+def test_devices_are_left_out():
+    """Anybody can mknod a character device 0:0; one of them in an archive made the
+    whole root filesystem be refused."""
+    raw = make_tgz([member(".", "dir"), member("./dev", "dir"), member("./dev/whiteout", "chr"),
+                    member("./dev/sda", "blk"), member("./dev/log", data=b"x")])
+    n, out = normalise(raw)
+    assert n == 5 and [(m.name, m.type) for m, _ in read_members(out)] == [
+        (".", tarfile.DIRTYPE), ("./dev", tarfile.DIRTYPE), ("./dev/log", tarfile.REGTYPE)]
 
 
 def test_member_cap():
@@ -274,6 +286,16 @@ def test_workspace_layout_and_cleanup(tmp_path):
     assert os.listdir(base) == []
 
 
+def test_a_firmware_name_that_is_no_text_is_staged_under_another_one(tmp_path):
+    src = os.path.join(os.fsencode(tmp_path), b"a\xff\n\x1b[2J g\xc3\xbc.bin")
+    with open(src, "wb") as f:
+        f.write(b"firmware")
+    ws = eu.Workspace.create(str(tmp_path / "base"), ME)
+    p = ws.stage_firmware(os.fsdecode(src))
+    assert os.path.basename(p) == "a___[2J g\u00fc.bin" and open(p, "rb").read() == b"firmware"
+    ws.cleanup()
+
+
 @pytest.mark.parametrize("prepare", ["symlink", "writable"])
 def test_unsafe_base_is_refused(tmp_path, prepare):
     base = tmp_path / "base"
@@ -285,6 +307,9 @@ def test_unsafe_base_is_refused(tmp_path, prepare):
         base.chmod(0o777)
     with pytest.raises(eu.ExtractUserError, match="symlink|writable"):
         eu.Workspace.create(str(base), ME)
+    with pytest.raises(eu.ExtractUserError, match="symlink|writable") as e:
+        eu.lock_runs(str(base), wait=0)
+    assert not isinstance(e.value, eu.ExtractBusy)           # waiting does not help
     assert not os.listdir(str(tmp_path / "elsewhere")) if prepare == "symlink" else True
 
 
@@ -499,7 +524,7 @@ def test_lock_runs_serialises(tmp_path):
     fd = eu.lock_runs(base, wait=0)
     try:
         t = [0.0]
-        with pytest.raises(eu.ExtractUserError, match="holds"):
+        with pytest.raises(eu.ExtractBusy, match="holds"):
             eu.lock_runs(base, wait=3, clock=lambda: t[0], sleep=lambda s: t.__setitem__(0, t[0] + s))
         assert t[0] >= 3                                  # it waited, bounded
     finally:
@@ -561,11 +586,38 @@ def test_pid_namespace_probe(monkeypatch):
     monkeypatch.setattr(eu.shutil, "which", lambda name, path=None: "/usr/bin/" + name)
     monkeypatch.setattr(eu.subprocess, "run",
                         lambda argv, **kw: calls.append(argv) or sp.CompletedProcess(argv, 0))
-    want = ["/usr/bin/unshare", "--pid", "--fork", "--kill-child", "--"]
+    want = ["/usr/bin/unshare", "--ipc", "--pid", "--fork", "--kill-child", "--"]
     assert eu.pid_namespace_prefix() == want and eu.pid_namespace_prefix() == want
     assert calls == [want + ["true"]]                     # probed once, cached
     argv = eu.command("/usr/bin/setpriv", eu.Ident("u", 9, 9), ["python3"], pidns=want)
-    assert argv[:6] == want + ["/usr/bin/setpriv"] and argv[-2:] == ["--", "python3"]
+    assert argv[:len(want) + 1] == want + ["/usr/bin/setpriv"] and argv[-2:] == ["--", "python3"]
+
+
+def test_no_ipc_namespace_is_no_reason_to_give_up_the_pid_namespace(monkeypatch):
+    import subprocess as sp
+    monkeypatch.setattr(eu, "_PIDNS", [])
+    monkeypatch.setattr(eu.shutil, "which", lambda name, path=None: "/usr/bin/" + name)
+    monkeypatch.setattr(eu.subprocess, "run", lambda argv, **kw: sp.CompletedProcess(argv, "--ipc" in argv))
+    assert eu.pid_namespace_prefix() == ["/usr/bin/unshare", "--pid", "--fork", "--kill-child", "--"]
+
+
+@pytest.mark.parametrize("host, cgroup, limit", [
+    (64 << 10, None, 2048), (64 << 10, "max", 2048),
+    (3 << 10, "max", 1536), (600, None, 512),
+    (64 << 10, 2 << 10, 1024), (64 << 10, 256, 512)])       # a container's own limit
+def test_default_memory_limit(monkeypatch, tmp_path, host, cgroup, limit):
+    """All sizes in MiB."""
+    file = tmp_path / "memory.max"
+    if cgroup is not None:
+        file.write_text("%s\n" % (cgroup if cgroup == "max" else cgroup << 20))
+
+    def opened(path, *args):
+        assert path == "/sys/fs/cgroup/memory.max"
+        return open(file, *args)
+    monkeypatch.setattr(eu, "open", opened, raising=False)
+    monkeypatch.setattr(eu.os, "sysconf", lambda name: {"SC_PHYS_PAGES": host << 8, "SC_PAGE_SIZE": 4096}[name])
+    assert eu.memory_limit_mib({}) == eu.memory_limit_mib({"FIRMAE_EXTRACT_MEM_MIB": " "}) == limit
+    assert eu.memory_limit_mib({"FIRMAE_EXTRACT_MEM_MIB": "8192"}) == 8192      # as asked for
 
 
 @pytest.mark.parametrize("outcome", ["fails", "raises", "missing"])

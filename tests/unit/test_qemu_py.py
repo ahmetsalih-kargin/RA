@@ -67,6 +67,13 @@ def test_audio_driver_is_set_for_arm_only_and_input_env_is_not_modified():
     assert environ == {"PATH": "/x"}
 
 
+@pytest.mark.parametrize("arch", ARCHS)
+def test_the_database_password_is_not_in_the_environment_of_qemu(arch):
+    environ = {"PATH": "/x", "FIRMAE_DB_PASSWORD": "s3cret", "PGPASSWORD": "s3cret", "FIRMAE_DB_PORT": "5433"}
+    assert "s3cret" not in qemu.initial_env(arch, environ).values()
+    assert qemu.initial_env(arch, environ)["FIRMAE_DB_PORT"] == "5433" and len(environ) == 4
+
+
 def test_build_is_pure(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     before = sorted(os.listdir(tmp_path))

@@ -15,26 +15,32 @@ released.
 import contextlib
 import fcntl
 import hashlib
+import itertools
 import json
 import os
+import re
+import secrets
 import shutil
 import signal
 import stat
 import subprocess
 import time
 
-from scripts.makeNetwork import EMULATION_FILE, runShWrapper
+from scripts import procgroup
+from scripts.makeNetwork import EMULATION_FILE, HOSTFWD_FILE, runShWrapper
 from scripts.procgroup import run_with_timeout
 
-from . import extractuser, hostfwd, lockprune, slots
+from . import extractuser, hostfwd, lockprune, procutil, slots
 from .check import ENDED_EARLY
 from .config import VALID_ARCHS
 from .errors import ExitCode, FirmAEError
+from .log import one_line
 from .state import State
 
 EXTRACT_TIMEOUT = 300       # seconds, as before
 CAPTURE_TIMEOUT = 600       # helper scripts (database lookups, architecture detection)
 RELEASE_TIMEOUT = 180       # cleanup of one image's resources
+RELEASE_GRACE = 15          # SIGKILL this long after SIGINT
 EXTRACT_GRACE = 30          # SIGKILL this long after SIGINT (was: no escalation)
 LOG_TAIL_LINES = 20
 LOG_TAIL_BYTES = 64 * 1024
@@ -49,6 +55,11 @@ IMAGE_TIMEOUT = 3600
 # cleanup); measured ~420 s for one candidate with TIMEOUT=CHECK_TIMEOUT=360.
 NETWORK_BASE_TIMEOUT = 900
 NETWORK_PER_INIT_MARGIN = 300
+# The candidates are files the firmware brings along, so their number has no
+# bound of its own (5,000 files named rcS: 59 days). Enough for 20 of them with the
+# default TIMEOUT and CHECK_TIMEOUT; one is always given its full time.
+NETWORK_MAX_TIMEOUT = 6 * 3600
+INIT_LIST_BYTES = 1 << 20   # read at most this much of scratch/<IID>/init
 STAGE_GRACE = 60            # SIGKILL this long after SIGINT: makeNetwork's cleanup trap needs time
 
 # Hardware profile (firmae/hwprofile.py): informational only, never decides the
@@ -90,6 +101,22 @@ LOCK_REVALIDATE_TRIES = 5
 # BUSY_RETRIES * BUSY_RETRY_DELAY (0.1 s) later than without the retries.
 BUSY_RETRIES = 5
 BUSY_RETRY_DELAY = 0.02
+# drop_leftover_rules (firmae.config), run for another image with the same guest
+# address, holds the image lock while it looks for our processes (measured: 25 to
+# 40 ms, longer on a busy host): 0.5 s before BUSY is reported.
+IMAGE_BUSY_RETRIES = 25
+
+# Whose outputs scratch/<IID>/ and images/<IID>.* are: the md5 of the firmware. The
+# image id alone does not say it: a recreated or another database gives the same
+# number to another firmware.
+OWNER_NAME = "firmware.md5"     # in scratch/<IID>/
+OWNER_SUFFIX = ".md5"           # images/<IID>.md5
+NOBODY = "-"                    # instead of the md5 while files are being set aside
+PUBLISHED_SUFFIXES = (".tar.gz", ".kernel")
+# What makeNetwork.py and check.py find out about an image. It must not outlive the
+# image: a rebuild that finds no network writes none of it again. result first: if
+# the rebuild fails, check mode must not take the old "true".
+FINDINGS = ("result", "web", "ping", "ip", "ip_num", "isDhcp", HOSTFWD_FILE, "run.sh", EMULATION_FILE)
 HASH_BLOCK = 1 << 20
 
 
@@ -103,6 +130,36 @@ def firmware_digest(path):
         for block in iter(lambda: f.read(HASH_BLOCK), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def image_name(path):
+    """The name of a firmware in scratch/<IID>/name. bash: `basename ${INFILE%.*}` --
+    strip from the LAST dot of the whole path"""
+    return os.path.basename(path[:path.rfind(".")] if "." in path else path)
+
+
+def _name_key(name):
+    """To compare names that different versions wrote: one_line() turns a tab into a
+    space and e.g. a no-break space into "?", older versions kept them, and
+    State.read() strips both at the ends."""
+    return re.sub(r"[\s?]+", "", one_line(name))
+
+
+def _there(name, dir_fd):
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+@contextlib.contextmanager
+def _directory(path, flags=0, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | flags, dir_fd=dir_fd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
 
 MAX_STAGE_TIMEOUT = 7 * 24 * 3600   # upper bound of FIRMAE_TIMEOUT_* (seconds)
@@ -149,10 +206,10 @@ class Pipeline:
         while it holds the flock): after our flock the name must still point
         to the file we locked. If the file was unlinked or replaced in
         between, our flock guards nothing -- close it and lock the current file.
-        Also only with dir_fd: a busy lock is tried again (BUSY_RETRIES, one
-        budget for the whole call) before BUSY is raised."""
+        A busy lock is tried again (BUSY_RETRIES, without dir_fd
+        IMAGE_BUSY_RETRIES; one budget for the whole call) before BUSY is raised."""
         name = os.path.basename(path) if dir_fd is not None else path
-        busy_retries = BUSY_RETRIES if dir_fd is not None else 0
+        busy_retries = BUSY_RETRIES if dir_fd is not None else IMAGE_BUSY_RETRIES
         for _ in range(LOCK_REVALIDATE_TRIES):
             fd, busy_retries = Pipeline._flock_once(path, name, what, dir_fd, busy_retries)
             try:
@@ -317,7 +374,8 @@ class Pipeline:
         """flock scratch/<IID>/.firmae.lock. Kept besides the firmware lock: it
         is what anything else that works on scratch/<IID> can take, and it costs
         nothing. Every FirmAE run of this IID holds the firmware lock first (same
-        md5), so between FirmAE runs this one is never the one that is busy."""
+        md5), so between FirmAE runs with the same database this one is never the
+        one that is busy."""
         self._lock_fd = self._flock(os.path.join(workdir, LOCK_NAME), "image %s" % iid)
 
     def _release_lock(self):
@@ -331,24 +389,36 @@ class Pipeline:
     def _network_timeout(self):
         """Bound for makeNetwork.py: base + per init candidate (see NETWORK_BASE_TIMEOUT)."""
         try:
-            with open(self.state.path("init"), errors="replace") as f:
+            with open(self.state.path("init"), "rb") as f:
                 # same count as makeNetwork's read().split("\n")[:-1]
-                candidates = f.read().count("\n")
+                candidates = f.read(INIT_LIST_BYTES).count(b"\n")
         except OSError:
             candidates = 0
         per_init = self.cfg.TIMEOUT + self.cfg.CHECK_TIMEOUT + NETWORK_PER_INIT_MARGIN
-        return stage_timeout("network", NETWORK_BASE_TIMEOUT + max(1, candidates) * per_init)
+        wanted = NETWORK_BASE_TIMEOUT + max(1, candidates) * per_init
+        bound = min(wanted, max(NETWORK_MAX_TIMEOUT, NETWORK_BASE_TIMEOUT + per_init))
+        limit = stage_timeout("network", bound)
+        if bound < wanted and limit == bound:
+            self.say.info("%d init candidates: not all may be tried within %d s "
+                          "(FIRMAE_TIMEOUT_NETWORK changes the limit)" % (candidates, bound), "network")
+        return limit
 
     def _bash_fn(self, name, *args):
-        """Call a function of firmae.config (secure_workdir, release_emulation)."""
+        """Call a function of firmae.config (secure_workdir, release_emulation). In a
+        session of its own: Ctrl-C at the terminal must not cut off the release. Nor
+        must a message that nobody reads any more: SIGPIPE is ignored."""
         try:
-            return subprocess.run(
-                ["bash", "-c", 'source ./firmae.config && "$@"', "_", name] + [str(a) for a in args],
-                cwd=self.cfg.root, env=self.cfg.env(), stdout=subprocess.DEVNULL,
-                timeout=RELEASE_TIMEOUT).returncode
-        except subprocess.TimeoutExpired:
+            rc, timed_out = procgroup.run_with_timeout(
+                ["bash", "-c", 'trap "" PIPE; source ./firmae.config && "$@"', "_", name] + [str(a) for a in args],
+                RELEASE_TIMEOUT, grace=RELEASE_GRACE, cwd=self.cfg.root, env=self.cfg.env(),
+                stdout=subprocess.DEVNULL)
+        except OSError as e:
+            self.say.error("cannot run %s: %s" % (name, e))
+            return int(ExitCode.INTERNAL)
+        if timed_out:
             self.say.error("%s timed out after %ds" % (name, RELEASE_TIMEOUT))
             return int(ExitCode.TIMEOUT)
+        return rc
 
     def _capture(self, argv):
         """Run a helper script, return its stdout; stderr goes to the terminal."""
@@ -376,6 +446,42 @@ class Pipeline:
             raise FirmAEError("extract", ExitCode.EXTRACTION,
                               "extractor.py (%s) failed with exit %d" % (flag, rc))
 
+    @staticmethod
+    def _worker_account(user, flag):
+        """(ident, setpriv) for the unprivileged worker."""
+        try:
+            ident = extractuser.lookup(user)
+            extractuser.require_root()
+            return ident, extractuser.find_setpriv()
+        except (extractuser.ExtractUserError, OSError) as e:
+            raise FirmAEError("extract", ExitCode.EXTRACTION, "extractor.py (%s): %s" % (flag, e))
+
+    @staticmethod
+    def _check_unchanged(infile, digest):
+        """The firmware lock and the mark are for the content read at the start, the
+        image id is for what the file contains now: the wait for a slot can be long."""
+        try:
+            same = firmware_digest(infile) == digest
+        except OSError as e:
+            raise FirmAEError("extract", ExitCode.EXTRACTION, "cannot read firmware %s: %s" % (infile, e))
+        if not same:
+            raise FirmAEError("extract", ExitCode.EXTRACTION, "firmware %s changed meanwhile" % infile)
+
+    def _register(self, infile, brand_args, digest):
+        """The image id of the firmware, reserved in the database before the first
+        extraction: _claim_image must look at the old outputs of that id first."""
+        from scripts import util
+        src = os.path.join(self.cfg.root, infile)
+        brand = brand_args[1] if brand_args else extractuser.path_brand(src, self.cfg.root)
+        try:
+            return util.register_image(src, brand, self.cfg.PSQL_IP, digest=digest)
+        except util.psycopg2.Error as e:
+            raise FirmAEError("extract", ExitCode.DATABASE, "image database: %s" % e) from e
+        except ValueError as e:                 # see _check_unchanged()
+            raise FirmAEError("extract", ExitCode.EXTRACTION, "firmware %s: %s" % (infile, e))
+        except OSError as e:
+            raise FirmAEError("extract", ExitCode.EXTRACTION, "cannot read firmware %s: %s" % (infile, e))
+
     def _extract_as(self, user, flag, infile, brand_args):
         """extractor.py as the unprivileged FIRMAE_EXTRACT_USER (SECURITY.md S9;
         see firmae/extractuser.py). Same images/<IID>.tar.gz / .kernel and
@@ -384,18 +490,15 @@ class Pipeline:
         cfg = self.cfg
         src = os.path.join(cfg.root, infile)
         base = extractuser.base_dir()
-        try:
-            ident = extractuser.lookup(user)
-            extractuser.require_root()
-            setpriv = extractuser.find_setpriv()
-        except (extractuser.ExtractUserError, OSError) as e:
-            raise FirmAEError("extract", ExitCode.EXTRACTION, "extractor.py (%s): %s" % (flag, e))
+        ident, setpriv = self._worker_account(user, flag)
         # All runs share the user's uid: one extraction at a time, and nothing of
         # an earlier one may still run (a process that left its process group).
         try:
             lock = extractuser.lock_runs(base)
-        except (extractuser.ExtractUserError, OSError) as e:
+        except extractuser.ExtractBusy as e:
             raise FirmAEError("extract", ExitCode.BUSY, "extractor.py (%s): %s" % (flag, e))
+        except (extractuser.ExtractUserError, OSError) as e:
+            raise FirmAEError("extract", ExitCode.EXTRACTION, "extractor.py (%s): %s" % (flag, e))
         try:
             self._stop_user_processes(ident, flag, "before")
             try:
@@ -427,10 +530,13 @@ class Pipeline:
         cfg = self.cfg
         images = os.path.join(cfg.root, "images")
         try:
+            memory = extractuser.memory_limit_mib()
             fw = ws.stage_firmware(src)
             script = ws.stage_script(os.path.join(cfg.root, "sources", "extractor", "extractor.py"))
             brand = brand_args[1] if brand_args else extractuser.path_brand(src, cfg.root)
             iid = util.register_image(fw, brand, cfg.PSQL_IP)
+            if self.iid is not None and iid != self.iid:     # we hold the lock of self.iid only
+                raise extractuser.ExtractUserError("the firmware file or the database changed meanwhile")
             name = extractuser.expected_name(iid, flag)
             done, present = ws.write_done_list(images, name)
             version_file = ws.prepare_version_file() if flag == "-nf" else None
@@ -441,7 +547,7 @@ class Pipeline:
         python = shutil.which("python3", path=cfg.env().get("PATH")) or "python3"
         metadata_args = ["--version-file", version_file] if version_file else []
         argv = extractuser.command(setpriv, ident, [python, script, "--image-id", iid] + metadata_args +
-                                   ["-np", flag, "--done-list", done, fw, ws.out],
+                                   ["--memory-mib", str(memory), "-np", flag, "--done-list", done, fw, ws.out],
                                    pidns=extractuser.pid_namespace_prefix())
         self.say.debug("extract (%s) as %s: %s" % (flag, ident.name, " ".join(argv)))
         # A helper must not inherit a writable host log file outside its quota.
@@ -455,6 +561,13 @@ class Pipeline:
         if timed_out:
             raise FirmAEError("extract", ExitCode.TIMEOUT,
                               "extractor.py (%s) timed out after %ds" % (flag, EXTRACT_TIMEOUT))
+        if rc == extractuser.EXIT_MEMORY:
+            message = ("extractor.py (%s) reached the memory limit of %d MiB per process and found nothing; "
+                       "%s raises it" % (flag, memory, extractuser.ENV_MEM))
+            if flag == "-nf":           # an image without the firmware's kernel is still built
+                self.say.info(message + " (continuing without the kernel)", "extract")
+                return
+            raise FirmAEError("extract", ExitCode.EXTRACTION, message)
         if rc != 0:
             raise FirmAEError("extract", ExitCode.EXTRACTION,
                               "extractor.py (%s) failed with exit %d" % (flag, rc))
@@ -484,7 +597,7 @@ class Pipeline:
                 f.seek(max(0, end - LOG_TAIL_BYTES))
                 tail = f.read(LOG_TAIL_BYTES).decode(errors="replace")
             for line in tail.splitlines()[-LOG_TAIL_LINES:]:
-                self.say.plain(line)
+                self.say.plain(one_line(line))      # may quote the firmware
         except OSError:
             pass
 
@@ -507,6 +620,215 @@ class Pipeline:
             self.say.error("%s failed (exit %d); last lines of %s:" % (os.path.basename(argv[0]), rc, logpath), stage)
             self._show_tail(logpath)
             raise FirmAEError(stage, code, "%s failed with exit %d" % (os.path.basename(argv[0]), rc))
+
+    # ----------------------------------------------- whose outputs an image id has
+
+    def _claim_image(self, iid, digest, name, registered):
+        """Take over scratch/<iid>: lock it, free what an earlier run left running
+        or mounted, and set the outputs of another firmware aside. Returns True when
+        there were some."""
+        if not (iid.isascii() and iid.isdigit()):    # str.isdigit() also accepts e.g. "²"
+            raise FirmAEError("extract", ExitCode.IMAGE_ID, "extractor.py failed!")
+        self.iid = iid
+        # The firmware lock already excludes other FirmAE runs of this image;
+        # the image lock is taken before scratch/<IID> is used.
+        workdir = self.cfg.scratch(iid)
+        os.makedirs(workdir, exist_ok=True)
+        if self._bash_fn("secure_workdir", workdir) != 0:
+            # e.g. scratch/<IID> is a symlink: nothing may be written through it
+            raise FirmAEError("lock", ExitCode.INTERNAL, "cannot secure %s (see above)" % workdir)
+        self._acquire_lock(workdir, iid)
+        # A previous run killed with SIGKILL dropped its locks but may have left
+        # its QEMU (own session), mount, loop devices or TAPs behind. With the
+        # locks held, whatever is left of this image is stale: free it once.
+        self._bash_fn("release_emulation", iid)
+        try:
+            with self._claimed_dirs(iid) as (scratch, work, images):
+                foreign = not self._outputs_are_ours(iid, digest, name, registered, work, images)
+                if foreign:
+                    self._set_aside(iid, scratch, work, images)
+                self._write_owner(work, OWNER_NAME, digest)
+                self._mark_images(images, iid, digest)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise FirmAEError("extract", ExitCode.INTERNAL,
+                              "cannot take over the old files of image id %s: %s" % (iid, e))
+        return foreign
+
+    @contextlib.contextmanager
+    def _images_dir(self):
+        """A descriptor of images/, or None as long as there is none."""
+        try:
+            fd = os.open(os.path.join(self.cfg.root, "images"), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except FileNotFoundError:
+            fd = None
+        try:
+            yield fd
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    @contextlib.contextmanager
+    def _claimed_dirs(self, iid):
+        """Descriptors of scratch/, scratch/<iid> and images/. The old files are looked
+        at and moved only through these: a container can write in scratch/ and put a
+        link in the place of scratch/<iid> at any time. scratch/ and images/ themselves
+        are mount points there; here they may be links, e.g. to another disk."""
+        with _directory(self.cfg.SCRATCH_DIR) as scratch, \
+                _directory(iid, os.O_NOFOLLOW, scratch) as work, self._images_dir() as images:
+            if not self._still_linked(self._lock_fd, "", LOCK_NAME, work):
+                raise FirmAEError("lock", ExitCode.INTERNAL,
+                                  "scratch/%s is not the directory that was locked a moment ago" % iid)
+            yield scratch, work, images
+
+    @staticmethod
+    def _owner(dir_fd, name):
+        """The md5 of the firmware in a mark, or NOBODY. None: there is no mark, or a
+        damaged one (a crash, a full disk), which says nothing about the files."""
+        if dir_fd is None:
+            return None
+        data = (hostfwd.read_regular_file(name, 64, dir_fd=dir_fd) or b"").decode("ascii", "replace").strip()
+        return data if data == NOBODY or re.fullmatch("[0-9a-f]{32}", data) else None
+
+    def _outputs_are_ours(self, iid, digest, name, registered, work, images):
+        """False when scratch/<iid> or images/<iid>.* were made from another firmware."""
+        owners = {self._owner(work, OWNER_NAME), self._owner(images, iid + OWNER_SUFFIX)} - {None}
+        if owners:
+            return owners == {digest}
+
+        def note(what):
+            return (hostfwd.read_regular_file(what, 4096, dir_fd=work) or b"").decode("utf-8", "replace").strip()
+        if not (images is not None and any(_there(iid + s, images) for s in PUBLISHED_SUFFIXES)
+                or any(_there(n, work) for n in ("image.raw", "run.sh", "web"))
+                or "true" in note("result").lower()):
+            return True
+        # Made before the owner was recorded: keep it when all we know agrees. The
+        # name is the firmware file's, now or when it was registered; the database that
+        # gave the id must also have seen the extraction (a new one has only just
+        # registered the firmware).
+        from scripts import util
+        recorded = _name_key(note("name"))
+        try:
+            if recorded and recorded != _name_key(name):
+                first = util.image_filename(iid, self.cfg.PSQL_IP)
+                if first is None or recorded != _name_key(image_name(first)):
+                    return False
+            # not registered: extractor.py itself recorded the extraction a moment ago
+            return not registered or util.rootfs_extracted(iid, self.cfg.PSQL_IP)
+        except util.psycopg2.Error as e:
+            raise FirmAEError("extract", ExitCode.DATABASE, "image database: %s" % e) from e
+
+    def _still_used(self, iid):
+        """What release_emulation could not free of scratch/<iid>, or None."""
+        workdir = self.cfg.scratch(iid)
+        root = os.path.realpath(workdir)
+        with open("/proc/self/mountinfo", errors="surrogateescape") as f:
+            for line in f:
+                point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), line.split(" ", 5)[4])
+                if (point + "/").startswith(root + "/"):
+                    return "%s is mounted" % point
+        if procutil.qemu_pids(self.cfg.SCRATCH_DIR, iid):
+            return "its QEMU is running"
+        image = os.path.join(workdir, "image.raw")
+        if os.path.exists(image) and subprocess.run(["losetup", "-j", image], stdout=subprocess.PIPE,
+                                                    timeout=CAPTURE_TIMEOUT).stdout.strip():
+            return "image.raw has a loop device"
+        return None
+
+    def _set_aside(self, iid, scratch, work, images):
+        """Move what another firmware left to scratch/<iid>.replaced-<time>/ and
+        images/<iid>.replaced-<time>.*: nobody may be able to make it again. Only
+        image.raw and the copy of the tarball are removed, and only if the tarball
+        that both are made from is certainly the same firmware's and stays. The image
+        lock is held and release_emulation has run."""
+        used = self._still_used(iid)
+        if used is not None:
+            raise FirmAEError("extract", ExitCode.INTERNAL,
+                              "scratch/%s is not from this firmware and cannot be set aside: %s" % (iid, used))
+        owner = self._owner(work, OWNER_NAME)
+        published = [s for s in PUBLISHED_SUFFIXES + (OWNER_SUFFIX,)
+                     if images is not None and _there(iid + s, images)]
+        copies = ()
+        if ".tar.gz" in published and owner not in (None, NOBODY) and owner == self._owner(images, iid + OWNER_SUFFIX):
+            copies = ("image.raw", iid + ".tar.gz")
+        names = self._old_names(work)
+        for n in itertools.count(1):
+            new = "%s.replaced-%s%s" % (iid, time.strftime("%Y%m%d-%H%M%S"), "-%d" % n if n > 1 else "")
+            if not (_there(new, scratch) or any(_there(new + s, images) for s in published)):
+                break
+        places = ["scratch/%s"] * bool(names) + ["images/%s.*"] * bool(published)
+        rebuild = ""
+        if "image.raw" in copies and "image.raw" in names:
+            rebuild = " (without the disk image image.raw: it is built again from the tarball when it is needed)"
+        started = False
+        try:
+            # These are a few quick steps: a signal waits, nothing is left half-way.
+            with procgroup.signals_held(), contextlib.ExitStack() as stack:
+                aside = None
+                try:
+                    if names:
+                        os.mkdir(new, 0o755, dir_fd=scratch)
+                        aside = stack.enter_context(_directory(new, os.O_NOFOLLOW, scratch))
+                        info = os.fstat(work)
+                        with contextlib.suppress(OSError):       # secure_workdir gave the user scratch/<iid>
+                            os.fchown(aside, info.st_uid, info.st_gid)
+                        if owner not in (None, NOBODY):
+                            self._write_owner(aside, OWNER_NAME, owner)
+                    # from here on they are nobody's until all of them are gone, also after a kill -9
+                    self._write_owner(work, OWNER_NAME, NOBODY)
+                except BaseException:        # e.g. a full disk: they are still their owner's, as before
+                    with contextlib.suppress(OSError):
+                        if aside is not None:
+                            os.unlink(OWNER_NAME, dir_fd=aside)
+                    with contextlib.suppress(OSError):
+                        os.rmdir(new, dir_fd=scratch)
+                    raise
+                started = True
+                for name in self._old_names(work) if names else ():
+                    if name in copies:
+                        with contextlib.suppress(IsADirectoryError):
+                            os.unlink(name, dir_fd=work)
+                            continue
+                    os.rename(name, name, src_dir_fd=work, dst_dir_fd=aside)
+                for suffix in published:
+                    os.rename(iid + suffix, new + suffix, src_dir_fd=images, dst_dir_fd=images)
+        finally:
+            if started and places:
+                self.say.info("%s: not from this firmware (another or a recreated database?); set aside as %s%s, "
+                              "building again" % (" and ".join(p % iid for p in places),
+                                                  " and ".join(p % new for p in places), rebuild), "extract")
+
+    @staticmethod
+    def _old_names(work):
+        return [n for n in os.listdir(work) if n not in (LOCK_NAME, OWNER_NAME)]
+
+    def _mark_images(self, images, iid, digest):
+        """images/<iid>.md5, once there is an output it can speak for."""
+        if images is not None and any(_there(iid + s, images) for s in PUBLISHED_SUFFIXES):
+            self._write_owner(images, iid + OWNER_SUFFIX, digest)
+
+    @staticmethod
+    def _write_owner(dir_fd, name, digest):
+        """Never half-written (also not after a power failure), never through a symlink."""
+        data = digest.encode() + b"\n"
+        if hostfwd.read_regular_file(name, 64, dir_fd=dir_fd) == data:
+            return
+        extra = ".%s" % secrets.token_hex(8)     # whatever an earlier run or a container left is not in the way
+        fd = os.open(name + extra, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o644, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.replace(name + extra, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except IsADirectoryError:
+                os.rename(name, name + extra + ".old", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                os.replace(name + extra, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(name + extra, dir_fd=dir_fd)
+            raise
 
     # ------------------------------------------------------- hardware profile
 
@@ -627,7 +949,8 @@ class Pipeline:
     # ------------------------------------------------------------------- run
 
     def run_firmware(self, infile):
-        """Process one firmware file. Returns an ExitCode; never raises FirmAEError."""
+        """Process one firmware file. Returns an ExitCode. Raises only what ends the
+        whole run: KeyboardInterrupt, or SystemExit (SIGTERM, SIGHUP)."""
         self.iid = None
         self.state = None
         self._hw_ran = False
@@ -635,24 +958,33 @@ class Pipeline:
         self._hw_dyn_pending = False
         failed = False
         try:
-            code = self._run(infile)
-            self._hw_summary()
-            return code
-        except FirmAEError as e:
-            failed = True
-            self.say.error(e.message, e.stage)
-            if e.result_text is not None and self.state is not None:
-                self.state.write("result", e.result_text)
-            if not self._hw_dyn_pending:
-                self._hw_summary()           # else: in `finally`, after the dynamic step
-            return e.code
+            try:
+                code = self._run(infile)
+                self._hw_summary()
+                return code
+            except FirmAEError as e:
+                self._reraise_stop(e)
+                failed = True
+                self.say.error(e.message, e.stage)
+                if e.result_text is not None and self.state is not None:
+                    self.state.write("result", e.result_text)
+                if not self._hw_dyn_pending:
+                    self._hw_summary()       # else: in `finally`, after the dynamic step
+                return e.code
+        except Exception as e:               # costs this firmware, not the rest of a directory
+            self._reraise_stop(e)
+            self.say.error("unexpected error: %s: %s" % (type(e).__name__, e), "internal")
+            self.say.trace(e)
+            return ExitCode.INTERNAL
         finally:
             # Only with the lock held: without it the image's QEMU, mount, loop
             # devices and TAPs may belong to another run that is still using them.
             try:
                 if self.iid is not None and self._lock_fd is not None:
-                    # QEMU, mount, loop devices, TAP/VLAN, /tmp sockets of this image only
-                    self._bash_fn("release_emulation", self.iid)
+                    # QEMU, mount, loop devices, TAP/VLAN, /tmp sockets of this image only.
+                    # A signal waits for it: the locks are given back next.
+                    with procgroup.signals_held():
+                        self._bash_fn("release_emulation", self.iid)
                     # The network step failed: its serial logs are the best evidence of
                     # what the firmware wanted. Run the dynamic step now -- after the
                     # release (QEMU is gone, the logs are final; release_emulation does
@@ -664,6 +996,14 @@ class Pipeline:
             finally:
                 self._release_lock()     # after the release: nobody may start on half-freed resources
                 self.say.close()
+
+    def _reraise_stop(self, e):
+        """Ctrl-C or SIGTERM and then an error while the stage was being stopped: the
+        error must not hide the signal, or a directory run would go on."""
+        stop = procgroup.stop_request(e)
+        if stop is not None:
+            self.say.error(e.message if isinstance(e, FirmAEError) else "%s: %s" % (type(e).__name__, e))
+            raise stop
 
     def _run(self, infile):
         cfg, say = self.cfg, self.say
@@ -701,9 +1041,7 @@ class Pipeline:
             raise FirmAEError("start", ExitCode.USAGE, "Invalid brand %s" % infile)
 
         brand_args = ["-b", brand] if brand else []
-        # bash: `basename ${INFILE%.*}` -- strip from the LAST dot of the whole path
-        stem = infile[:infile.rfind(".")] if "." in infile else infile
-        filename = os.path.basename(stem)
+        filename = one_line(image_name(infile))
 
         # -------- extract filesystem
         # Before the first stage that writes: a run that cannot get this lock
@@ -712,40 +1050,39 @@ class Pipeline:
         # FIRMAE_MAX_PARALLEL: may wait here, holding only the firmware lock
         self._acquire_slot()
         t_start = time.monotonic()
+        user = extractuser.requested_user()
+        if user:
+            self._worker_account(user, "-nk")        # nothing is registered without one
+            iid = self._register(infile, brand_args, digest)
+            # before the worker runs: it skips an output that exists
+            self._claim_image(iid, digest, image_name(infile), registered=True)
+        else:
+            self._check_unchanged(infile, digest)
         self._extract("-nk", infile, brand_args)
-
-        rc, iid = self._capture(["./scripts/util.py", "get_iid", infile, cfg.PSQL_IP])
-        if rc != 0:      # a database error is not "no image id"
-            raise FirmAEError("extract", ExitCode.DATABASE,
-                              "image id lookup failed (util.py get_iid exit %d; its error is shown above)" % rc)
-        if not (iid.isascii() and iid.isdigit()):    # str.isdigit() also accepts e.g. "²"
-            raise FirmAEError("extract", ExitCode.IMAGE_ID, "extractor.py failed!")
-        self.iid = iid
-
-        # The firmware lock already excludes other FirmAE runs of this image;
-        # the image lock is taken before scratch/<IID> is used.
-        workdir = cfg.scratch(iid)
-        os.makedirs(workdir, exist_ok=True)
-        if self._bash_fn("secure_workdir", workdir) != 0:
-            # e.g. scratch/<IID> is a symlink: nothing may be written through it
-            raise FirmAEError("lock", ExitCode.INTERNAL, "cannot secure %s (see above)" % workdir)
-        self._acquire_lock(workdir, iid)
-        # A previous run killed with SIGKILL dropped its locks but may have left
-        # its QEMU (own session), mount, loop devices or TAPs behind. With the
-        # locks held, whatever is left of this image is stale: free it once.
-        self._bash_fn("release_emulation", iid)
+        if not user:
+            rc, iid = self._capture(["./scripts/util.py", "get_iid", infile, cfg.PSQL_IP])
+            if rc != 0:      # a database error is not "no image id"
+                raise FirmAEError("extract", ExitCode.DATABASE,
+                                  "image id lookup failed (util.py get_iid exit %d; its error is shown above)" % rc)
+            self._check_unchanged(infile, digest)
+            if self._claim_image(iid, digest, image_name(infile), registered=False):
+                self._extract("-nk", infile, brand_args)
 
         # -------- extract kernel
         self._extract("-nf", infile, brand_args)
+        with self._images_dir() as images:
+            self._mark_images(images, iid, digest)
 
-        self.state = st = State(workdir)
+        self.state = st = State(cfg.scratch(iid))
         say.bind(iid, st.path("firmae.log"))
         st.write("name", filename)
         st.write("brand", brand)
         os.sync()
 
+        # it can be missing: removed to save space, or by _set_aside() in a directory that was moved back
+        have_disk = os.path.isfile(st.path("image.raw"))
         if self.option == "check" and st.exists("result"):
-            if st.flag("result"):
+            if st.flag("result") and have_disk:
                 # rewrite it unchanged: docker-helper.py only trusts a result
                 # written after the run started (mtime), else this already
                 # emulated image would be reported as failed
@@ -791,17 +1128,17 @@ class Pipeline:
         st.write_time("arch", time.monotonic() - t_start)
 
         # -------- QEMU image + network inference
-        if not self._emulation_is_current(iid):
-            if st.flag("web"):
-                say.info("scratch/%s was built by another FirmAE version (run.sh or %s): "
-                         "building the image again" % (iid, EMULATION_FILE), "image")
-            # makeNetwork.py writes run.sh only when it finds a network; without
-            # these files a later step cannot start the old script either. result
-            # first: if this run fails, check mode must not take the old "true"
-            for name in ("result", "web", "ping", "run.sh", EMULATION_FILE):
+        done = st.flag("web")
+        if done and not have_disk:
+            done = False
+            say.info("scratch/%s/image.raw is missing: building the image again" % iid, "image")
+        elif done and not self._emulation_is_current(iid):
+            done = False
+            say.info("scratch/%s was built by another FirmAE version (run.sh or %s): "
+                     "building the image again" % (iid, EMULATION_FILE), "image")
+        if not done:
+            for name in FINDINGS + (ENDED_EARLY,):  # of an earlier run
                 st.remove(name)
-        if not st.flag("web"):
-            st.remove(ENDED_EARLY)                  # of an earlier run
             self._hwprofile_static(tarball)         # informational; before the image is built
             t = time.monotonic()
             self._step("tar2db", ["python3", "-u", "./scripts/tar2db.py", "-i", iid, "-f",
@@ -820,16 +1157,16 @@ class Pipeline:
             self._step("network", ["python3", "-u", "./scripts/makeNetwork.py", "-i", iid, "-q",
                                    "-o", "-a", arch],
                        "makeNetwork.log", ExitCode.NETWORK, timeout=self._network_timeout())
-            for mode in ("debug", "analyze", "boot"):
-                try:
-                    os.symlink("./run.sh", st.path("run_%s.sh" % mode))
-                except FileExistsError:
-                    pass
             st.write_time("network", time.monotonic() - t)
             self._hw_dyn_pending = False
             self._hwprofile_dynamic()              # informational; serial logs of the emulation
         else:
             say.info("%s already succeed emulation!!!" % infile, "network")
+        # also for an image that is there already: the run that built it may have
+        # ended right after the network step
+        for mode in ("debug", "analyze", "boot"):
+            with contextlib.suppress(FileExistsError):
+                os.symlink("./run.sh", st.path("run_%s.sh" % mode))
 
         ip = ""
         ping = st.flag("ping")
@@ -882,32 +1219,42 @@ class Pipeline:
         our image lock (as stdin): the image stays locked until its tools are gone."""
         t = time.monotonic()
         analyze = self.option == "analyze"
-        proc = subprocess.Popen((["setpriv", "--pdeathsig", "TERM", "--"] if analyze else [])
-                                + ["bash", "scripts/run_mode.sh", self.option, iid, arch, brand, ip,
-                                   "true" if web else "false", "true" if ping else "false",
-                                   self.cfg.PSQL_IP],
-                                cwd=self.cfg.root, env=self.cfg.env(), start_new_session=analyze,
-                                stdin=self._lock_fd if analyze else None)
+        proc = None
         try:
+            with procgroup.signals_held():       # else a signal in here leaves a mode nobody stops
+                proc = subprocess.Popen((["setpriv", "--pdeathsig", "TERM", "--"] if analyze else [])
+                                        + ["bash", "scripts/run_mode.sh", self.option, iid, arch, brand, ip,
+                                           "true" if web else "false", "true" if ping else "false",
+                                           self.cfg.PSQL_IP],
+                                        cwd=self.cfg.root, env=self.cfg.env(), start_new_session=analyze,
+                                        stdin=self._lock_fd if analyze else None,
+                                        preexec_fn=procgroup.unblock_signals)
             rc = proc.wait()
         except BaseException:
             # Ctrl-C normally reaches run_mode.sh itself (same process group); a
             # SIGTERM to us only does not -- stop it, then let the caller clean up
-            proc.terminate()
-            if not analyze:
-                # bash runs its trap only after the foreground command (run.sh, debug.py)
-                with contextlib.suppress(OSError):
-                    subprocess.run(["pkill", "-TERM", "-P", str(proc.pid)])
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            if proc is not None:
+                with procgroup.signals_held():
+                    self._stop_mode(proc, analyze)
             raise
         finally:
-            if analyze:
+            if analyze and proc is not None:
                 with contextlib.suppress(OSError):
                     os.killpg(proc.pid, signal.SIGKILL)
         if self.option == "analyze":
             self.state.write_time("analyze", time.monotonic() - t)
         return rc
+
+    @staticmethod
+    def _stop_mode(proc, analyze):
+        procgroup.interrupted_wait(proc)
+        proc.terminate()
+        if not analyze:
+            # bash runs its trap only after the foreground command (run.sh, debug.py)
+            with contextlib.suppress(OSError):
+                subprocess.run(["pkill", "-TERM", "-P", str(proc.pid)])
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            procgroup.reap(proc)

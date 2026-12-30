@@ -6,10 +6,12 @@ Mirrors the defensive conventions of the FirmAE fork (SECURITY.md / hwreport.py)
 - Inputs passed to subprocess argument lists are strictly validated (no shell).
 """
 
+import hmac
 import os
 import re
 import secrets
 import stat
+import time
 
 # Canonical positive integer IID (same rule as firmae/hwreport.py)
 IID_RE = re.compile(r"^[1-9][0-9]{0,17}$")
@@ -44,6 +46,35 @@ def generate_csrf_token():
     return secrets.token_hex(32)
 
 
+def generate_login_token():
+    """Per-process secret in the address that is printed: opening it signs a browser in."""
+    return secrets.token_urlsafe(24)
+
+
+def same_secret(given, expected):
+    """Compare in constant time. `given` can be any text a client sent."""
+    return hmac.compare_digest(given.encode("utf-8", "surrogatepass"), expected.encode("utf-8"))
+
+
+def cookie_values(headers, name):
+    """Every value the request gives for the cookie `name`. By hand: 127.0.0.1 is shared
+    with every other port, and http.cookies drops all cookies after one it cannot read."""
+    pairs = (part.partition("=") for line in headers.get_all("Cookie", []) for part in line.split(";"))
+    return [value.strip() for key, _, value in pairs if key.strip() == name]
+
+
+def printable(text):
+    """`text` as it can be shown and sent: a byte of a file name that is not UTF-8 as
+    \\xNN, half a surrogate pair (NTFS allows it) as \\uNNNN, control characters as "?"."""
+    def show(ch):
+        if "\udc80" <= ch <= "\udcff":
+            return "\\x%02x" % (ord(ch) - 0xDC00)
+        if "\ud800" <= ch <= "\udfff":
+            return "\\u%04x" % ord(ch)
+        return ch if ch.isprintable() else "?"
+    return "".join(map(show, text))
+
+
 def is_valid_iid(value):
     return isinstance(value, str) and bool(IID_RE.fullmatch(value))
 
@@ -64,10 +95,8 @@ def sanitize_filename(name):
     if not base or base in (".", ".."):
         return ""
     cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base)
-    cleaned = cleaned.lstrip(".")
-    if not cleaned:
-        return ""
-    return cleaned[:180]
+    # Windows drops dots at the end: "readme.md." would be the README
+    return cleaned.lstrip(".")[:180].rstrip(".")
 
 
 def resolve_within(base_dir, rel_path, allow_symlink=False):
@@ -99,6 +128,18 @@ def resolve_within(base_dir, rel_path, allow_symlink=False):
     if common != base_real or cand_real == base_real:
         return None
     return cand_real
+
+
+def replace_file(source, target, attempts=10):
+    """os.replace(). Windows refuses it while another program has `target` open (a
+    virus scanner, a running job): try again for about a second, then PermissionError."""
+    for left in range(attempts - 1, -1, -1):
+        try:
+            return os.replace(source, target)
+        except PermissionError:
+            if os.name != "nt" or not left:
+                raise
+            time.sleep(0.1)
 
 
 def read_regular_file_capped(path, max_bytes):

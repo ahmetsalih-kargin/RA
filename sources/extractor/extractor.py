@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import errno
 import hashlib
+import lzma
 import multiprocessing
 import os
 import shutil
@@ -19,6 +20,7 @@ import sys
 import tarfile
 import tempfile
 import traceback
+import zlib
 
 import magic
 import binwalk
@@ -51,6 +53,74 @@ QUOTA_HINT = ("the extraction workspace is full (no space or inodes left); raise
 
 class WorkspaceFull(OSError):
     """Extraction ran out of space or inodes; its output must not be published."""
+
+
+EXIT_MEMORY = 4                 # firmae/extractuser.py knows it too
+MEMORY_HINT = ("extraction reached its memory limit and found nothing; raise "
+               "FIRMAE_EXTRACT_MEM_MIB (MiB per process) and run again")
+THREAD_STACK = 8 << 20
+
+
+class MemoryLimit(Exception):
+    """An allocation failed under --memory-mib and an output that was asked for is missing."""
+
+
+def limit_memory(mib):
+    """Bound the memory of this process and of each helper it starts, not their sum.
+
+    RLIMIT_DATA (all private writable memory since Linux 4.7), not RLIMIT_AS: unsquashfs
+    starts threads for every CPU and reserves some 72 MiB of address space for each,
+    1.3 GiB with 16 CPUs, 9 GiB with 128, of which it uses less than 80 MiB.
+    The stacks of those threads do count: they come on top of the limit."""
+    import resource
+    limit = (mib << 20) + THREAD_STACK * (os.cpu_count() or 1)
+    hard = resource.getrlimit(resource.RLIMIT_DATA)[1]
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
+
+
+def is_memory_error(exc):
+    """MemoryError, also as the reason of another exception (binwalk re-raises)."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, MemoryError):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+@contextlib.contextmanager
+def watched_memory(limit, hit):
+    """Call hit() when an allocation fails. binwalk's plugins hide it: they take any
+    exception of these two functions for "not compressed data". None: no limit."""
+    if limit is None:
+        yield
+        return
+    saved = lzma.decompress, zlib.decompress
+
+    def watched(function):
+        def call(*args, **kwargs):
+            try:
+                return function(*args, **kwargs)
+            except MemoryError:
+                hit()
+                raise
+        return call
+    lzma.decompress, zlib.decompress = map(watched, saved)
+    try:
+        yield
+    finally:
+        lzma.decompress, zlib.decompress = saved
+
+
+def helper_used(limit):
+    """A helper (all we know of it is its largest size) came near the limit. A child
+    begins with our size, which counts as its own: only more than our largest says anything."""
+    import resource
+    used = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    return used > resource.getrusage(resource.RUSAGE_SELF).ru_maxrss and used * 1024 > limit // 2
 
 
 def workspace_full(path):
@@ -86,7 +156,7 @@ def is_quota_error(exc):
 
 @contextlib.contextmanager
 def checked_extractors(check):
-    """Call check() after each extraction utility binwalk runs: there a write
+    """Call check(succeeded) after each extraction utility binwalk runs: there a write
     that hit the quota still shows, before binwalk deletes the carved input."""
     try:
         from binwalk.modules.extractor import Extractor as utilities
@@ -99,7 +169,7 @@ def checked_extractors(check):
 
     def execute(self, *args, **kwargs):
         result = run(self, *args, **kwargs)
-        check()
+        check(bool(result[0]) if isinstance(result, tuple) else True)
         return result
     utilities.execute = execute
     try:
@@ -274,6 +344,9 @@ class Extractor(object):
         self.version_file = None
         # Set once the workspace ran full: nothing may be published afterwards.
         self.out_of_space = False
+        # The limit of --memory-mib in bytes, and whether something reached it
+        self.memory_limit = None
+        self.out_of_memory = False
 
         # Hostname of SQL server
         self.database = server
@@ -350,7 +423,8 @@ class Extractor(object):
         """
         Internal function used by '_rm' to print out errors.
         """
-        print(("!! %s: Cannot delete %s!\n%s" % (function, path, excinfo)))
+        with contextlib.suppress(OSError):      # nobody reads it any more: go on deleting
+            print(("!! %s: Cannot delete %s!\n%s" % (function, path, excinfo)))
 
     @staticmethod
     def io_find_rootfs(start, recurse=True):
@@ -422,6 +496,8 @@ class Extractor(object):
 
         self.visited.clear()
         ExtractionItem(self, path, 0, self.image_id, self.debug).extract()
+        if self.out_of_memory and not (self.kernel_done and self.rootfs_done):
+            raise MemoryLimit()
 
 class ExtractionItem(object):
     """
@@ -593,6 +669,15 @@ class ExtractionItem(object):
         return WorkspaceFull(errno.ENOSPC, QUOTA_HINT if self.extractor.image_id
                              else os.strerror(errno.ENOSPC))
 
+    def _memory_hit(self):
+        self.extractor.out_of_memory = True
+
+    def _after_helper(self, succeeded):
+        limit = self.extractor.memory_limit
+        if limit and not succeeded and helper_used(limit):
+            self._memory_hit()
+        self._check_workspace(self.temp)
+
     def _output_exists(self, path):
         return os.path.isfile(path) or os.path.basename(path) in self.extractor.done
 
@@ -716,13 +801,15 @@ class ExtractionItem(object):
                                   self.extractor.do_kernel,
                                   self.extractor.do_rootfs))
 
-            check = (lambda: self._check_workspace(self.temp)) if self.extractor.image_id else None
-            with checked_extractors(check):
+            check = self._after_helper if self.extractor.image_id else None
+            with checked_extractors(check), watched_memory(self.extractor.memory_limit, self._memory_hit):
                 modules = binwalk.scan(self.item, *binwalk_args(), "-C", self.temp,
                                        signature=True, quiet=True)
             # binwalk keeps its modules' exceptions (also check() above) in .errors
             for module in modules:
                 for error in getattr(module, "errors", None) or ():
+                    if is_memory_error(getattr(error, "exception", None)):
+                        self._memory_hit()
                     if is_quota_error(getattr(error, "exception", None)):
                         self.extractor.out_of_space = True
                         raise self._full_error() from error.exception
@@ -770,6 +857,8 @@ class ExtractionItem(object):
                 if isinstance(exc, WorkspaceFull):
                     raise
                 raise self._full_error() from exc
+            if is_memory_error(exc):
+                self._memory_hit()
             print ("ERROR: ", self.item)
             traceback.print_exc()
 
@@ -1078,12 +1167,15 @@ def main():
                         that are already extracted elsewhere")
     parser.add_argument("--image-id", help="Use the numeric image ID supplied by the host in offline mode")
     parser.add_argument("--version-file", help="Write the detected kernel description for the host")
+    parser.add_argument("--memory-mib", type=int, help="Memory limit of this process and of each helper")
     arg = parser.parse_args()
     if arg.image_id is not None:
         if not (arg.image_id.isascii() and arg.image_id.isdigit() and not arg.sql and os.path.isfile(arg.input)):
             parser.error("--image-id requires a numeric ID, one input file and offline operation")
-    elif arg.version_file:
-        parser.error("--version-file requires --image-id")
+    elif arg.version_file or arg.memory_mib is not None:
+        parser.error("--version-file and --memory-mib require --image-id")
+    if arg.memory_mib is not None and arg.memory_mib < 1:
+        parser.error("--memory-mib must be positive")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         print("Run the extractor as an unprivileged user. The FirmAE pipeline "
               "uses the firmae-extract account by default.", file=sys.stderr)
@@ -1099,9 +1191,13 @@ def main():
         print("[*] Output: %s" % arg.output)
 
     if arg.image_id:
+        for stream in (sys.stdout, sys.stderr):     # names in the firmware need not be UTF-8
+            stream.reconfigure(errors="backslashreplace")
         try:
             restrict_worker_connections()
             restrict_worker_writes(os.path.dirname(os.path.abspath(arg.output)))
+            if arg.memory_mib is not None:
+                limit_memory(arg.memory_mib)
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
             print("Cannot isolate extraction worker: %s" % exc, file=sys.stderr)
             return 1
@@ -1128,8 +1224,12 @@ def main():
                         arg.brand,  arg.debug, done)
     extract.image_id = arg.image_id
     extract.version_file = arg.version_file
+    extract.memory_limit = arg.memory_mib << 20 if arg.memory_mib is not None else None
     try:
         extract.extract()
+    except MemoryLimit:
+        print("[-] Extraction stopped: %s" % MEMORY_HINT, file=sys.stderr)
+        return EXIT_MEMORY
     except Exception as exc:
         if not is_quota_error(exc):
             raise

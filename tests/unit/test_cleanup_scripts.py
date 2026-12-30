@@ -85,24 +85,72 @@ def test_delete_sh_targets_only_its_own_image(repo_root, tmp_path, fake_system, 
 
 
 def test_cleanup_sh_targets_only_firmae(repo_root, tmp_path, fake_system):
+    """What the kernel says about mounts and loop devices is faked, as raw as it is."""
     bindir, log = fake_system
     stub(bindir, "docker", 'echo "docker $*" >> "%s"; [ "$1" = ps ] && echo abc123' % log)
     stub(bindir, "xargs", 'read -r x; echo "xargs $* $x" >> "%s"' % log)
-    stub(bindir, "findmnt", 'printf "%s\\n" / /home/u/FirmAE/scratch/3/image /mnt/usb /work/FirmAE/scratch/12/image')
-    stub(bindir, "losetup", '[ "$1" = -l ] && printf "%%s\\n" '
-         '"/dev/loop0 /var/lib/snapd/snaps/core.snap" "/dev/loop5 /home/u/FirmAE/scratch/3/image.raw" '
-         '"/dev/loop6 /work/FirmAE/scratch/12/image.raw" "/dev/loop7 /home/u/vm.img"; '
-         '[ "$1" = -d ] && echo "losetup $*" >> "%s"' % log)
+    stub(bindir, "umount", 'printf "umount<%%s>" "$@" >> "%s"; echo >> "%s"' % (log, log))
+    stub(bindir, "losetup", '[ "$1" = -d ] && echo "losetup $*" >> "%s"' % log)
+    mounts = ["/", "/home/u/FirmAE/scratch/3/image", "/mnt/usb", "/work/FirmAE/scratch/12/image",
+              "/home/u/Masa\u00fcst\u00fc/Firm AE (x)/scratch/4/image", "/a\\b\tc\nd%s*/scratch/5/image",
+              # not FirmAE's
+              "/home/u/FirmAE/scratch/3/images", "/home/u/FirmAE/scratch/3/image/x", "/data/scratch/abc/image",
+              "/data/xscratch/3/image2", "/home/u/scratch/3 /image"]
+    escaped = [m.replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011").replace("\n", "\\012")
+               for m in mounts]
+    (tmp_path / "mountinfo").write_bytes(b"".join(
+        b"%d 20 7:%d / %s rw,relatime shared:1 - ext4 /dev/x rw\n" % (30 + i, i, m.encode())
+        for i, m in enumerate(escaped)) + b"99 20 7:9 / /caf\xe9/scratch/6/image rw - ext4 /dev/x rw\n")
+    for name, image in (("loop0", "/var/lib/snapd/snaps/core.snap"), ("loop5", "/home/u/FirmAE/scratch/3/image.raw"),
+                        ("loop6", "/work/FirmAE/scratch/12/image.raw"), ("loop7", "/home/u/vm.img"), ("loop8", None),
+                        ("loop9", "/home/u/Masa\u00fcst\u00fc/Firm AE (x)/scratch/4/image.raw"),
+                        ("loop10", "/a\\b\tc%s*/scratch/5/image.raw (deleted)"),
+                        ("loop11", "/home/u/scratch/3/image.raw.bak"), ("loop12", "/home/u/scratch/x/image.raw"),
+                        ("sda", "/home/u/FirmAE/scratch/3/image.raw")):
+        (tmp_path / "block" / name / "loop").mkdir(parents=True)
+        if image:
+            (tmp_path / "block" / name / "loop" / "backing_file").write_text(image + "\n")
+    text = (repo_root / "util" / "cleanup.sh").read_text(encoding="utf-8")
+    for real, fake in (("MOUNTINFO=/proc/self/mountinfo\n", "MOUNTINFO='%s'\n" % (tmp_path / "mountinfo")),
+                       ("SYS_BLOCK=/sys/block\n", "SYS_BLOCK='%s'\n" % (tmp_path / "block"))):
+        assert text.count(real) == 1
+        text = text.replace(real, fake)
+    (tmp_path / "cleanup.sh").write_text(text, encoding="utf-8")
     env = dict(os.environ, PATH="%s:%s" % (bindir, os.environ["PATH"]))
-    res = subprocess.run(["bash", str(repo_root / "util" / "cleanup.sh")], env=env,
-                         capture_output=True, text=True, timeout=30)
+    res = subprocess.run(["bash", str(tmp_path / "cleanup.sh")], env=env, capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0 and res.stderr == ""
+    c = log.read_bytes()
+    assert b"docker ps -aq --filter ancestor=fcore\n" in c
+    assert b"xargs -r docker rm -f abc123\n" in c
+    # the latest mount first
+    assert c[c.index(b"umount"):c.index(b"losetup")] == b"".join(b"umount<%s>\n" % m for m in [
+        b"/caf\xe9/scratch/6/image"] + [mounts[i].encode() for i in (5, 4, 3, 1)])
+    assert sorted(x for x in c.splitlines() if x.startswith(b"losetup")) == [
+        b"losetup -d /dev/loop10", b"losetup -d /dev/loop5", b"losetup -d /dev/loop6", b"losetup -d /dev/loop9"]
+
+
+def test_cleanup_sh_unmounts_paths_with_special_characters(repo_root, tmp_path, fake_system):
+    """Real mounts, in a mount namespace of our own; containers and loop devices stay stubs."""
+    if shutil.which("unshare") is None or subprocess.run(["unshare", "-rm", "true"], capture_output=True).returncode:
+        pytest.skip("no unprivileged mount namespaces")
+    bindir, log = fake_system
+    (bindir / "umount").unlink()
+    for name in ("docker", "xargs", "losetup"):
+        stub(bindir, name, "exit 0")
+    base = tmp_path / "Masa\u00fcst\u00fc \\ (x)"
+    for name in ("scratch/3/image", "scratch/3/image2", "usb disk"):
+        (base / name).mkdir(parents=True)
+    script = """
+        cd "$1" || exit 1
+        for d in scratch/3/image scratch/3/image2 "usb disk"; do mount -t tmpfs none "$d" && : > "$d/mounted" || exit 1; done
+        bash "$2" || exit 1
+        find . -name mounted | sort
+    """
+    env = dict(os.environ, PATH="%s:%s" % (bindir, os.environ["PATH"]))
+    res = subprocess.run(["unshare", "-rm", "bash", "-c", script, "_", str(base), str(repo_root / "util" / "cleanup.sh")],
+                         env=env, capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, res.stderr
-    c = calls(log)
-    assert "docker ps -aq --filter ancestor=fcore" in c
-    assert "xargs -r docker rm -f abc123" in c
-    assert [x for x in c if x.startswith("umount")] == [
-        "umount /work/FirmAE/scratch/12/image", "umount /home/u/FirmAE/scratch/3/image"]
-    assert [x for x in c if x.startswith("losetup -d")] == ["losetup -d /dev/loop5", "losetup -d /dev/loop6"]
+    assert res.stdout.splitlines() == ["./scratch/3/image2/mounted", "./usb disk/mounted"]
 
 
 @pytest.mark.parametrize("env_pw, expected", [(None, "firmadyne"), ("s3cret", "s3cret")])

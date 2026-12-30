@@ -167,3 +167,45 @@ def test_equivalent_to_grep_ril(tmp_path, monkeypatch, old_cmd, regex):
     old = sorted(sh(old_cmd, tmp_path))
     monkeypatch.chdir(tmp_path)
     assert fwscan.grep_files("./1", regex, ignore_case=True) == old
+
+
+# ---------------------------------------------------------------- size limits
+
+def test_only_the_start_of_a_huge_file_is_scanned(tmp_path, monkeypatch):
+    monkeypatch.setattr(fwscan, "MAX_STRINGS", 2 * fwscan.CHUNK)
+    f = tmp_path / "big"
+    f.write_bytes(b"start\0" + b"\0" * (2 * fwscan.CHUNK) + b"behind\0")
+    assert fwscan.strings_of(str(f)) == ["start"]
+
+
+def test_a_text_file_is_read_up_to_a_limit(tmp_path):
+    f = tmp_path / "page.htm"
+    f.write_bytes(b"x" * fwscan.MAX_TEXT)
+    assert len(fwscan.read_text(str(f))) == fwscan.MAX_TEXT
+    with open(f, "ab") as out:
+        out.write(b"\naction=x")
+    with pytest.raises(OSError):
+        fwscan.read_text(str(f))
+    assert fwscan.grep_lines(str(tmp_path), rb"action=") == []
+
+
+def test_log_lines_start_at_an_offset(tmp_path):
+    f = tmp_path / "log"
+    f.write_bytes(b"old\nnew \xff\r\n" + b"y" * (fwscan.MAX_LOG_LINE + 5))
+    lines = list(fwscan.log_lines(str(f), 4, last=True))
+    assert lines[0] == (4, "new \ufffd\r\n")
+    assert [(at, len(text)) for at, text in lines[1:]] == [(11, fwscan.MAX_LOG_LINE), (11 + fwscan.MAX_LOG_LINE, 5)]
+    assert list(fwscan.log_lines(str(tmp_path / "none"))) == []
+
+
+def test_a_half_written_last_line_is_left_out_until_it_is_complete(tmp_path):
+    f = tmp_path / "log"
+    f.write_bytes(b"one\nd34d1")
+    assert list(fwscan.log_lines(str(f))) == [(0, "one\n")]
+    assert list(fwscan.log_lines(str(f), last=True)) == [(0, "one\n"), (4, "d34d1")]
+    with f.open("ab") as log:
+        log.write(b"23\n")
+    assert list(fwscan.log_lines(str(f))) == [(0, "one\n"), (4, "d34d123\n")]
+    # a piece of a longer line does not change any more
+    f.write_bytes(b"y" * (fwscan.MAX_LOG_LINE + 5))
+    assert [len(text) for _, text in fwscan.log_lines(str(f))] == [fwscan.MAX_LOG_LINE]

@@ -424,6 +424,7 @@ def test_check_mode_skip_does_not_touch_the_profile(hw):
     work = hw / "scratch" / IID
     work.mkdir(parents=True)
     (work / "result").write_text("true\n")
+    (work / "image.raw").write_text("disk")
     (work / "hw_profile.json").write_text(json.dumps(GOOD))
     before = os.stat(work / "hw_profile.json")
     code, out, _ = run(hw)

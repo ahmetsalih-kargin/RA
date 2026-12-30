@@ -34,11 +34,12 @@ that no run holds).
 """
 
 
-def firmware_list(path):
-    """A file, or every file below a directory (sorted: find's order was arbitrary)."""
+def firmware_list(path, onerror=None):
+    """A file, or every file below a directory (sorted: find's order was arbitrary).
+    onerror is called with the OSError of a directory that cannot be read."""
     if not os.path.isdir(path):
         return [path]
-    return [os.path.join(d, f) for d, _, files in sorted(os.walk(path)) for f in sorted(files)]
+    return [os.path.join(d, f) for d, _, files in sorted(os.walk(path, onerror=onerror)) for f in sorted(files)]
 
 
 def _load_config(say):
@@ -107,7 +108,8 @@ def main(argv=None):
         say.error(str(e))
         return int(ExitCode.USAGE)
 
-    raise_on_sigterm()           # SIGTERM/SIGHUP -> SystemExit so cleanup runs
+    # SIGTERM/SIGHUP -> SystemExit so cleanup runs; it is not interrupted by another one
+    raise_on_sigterm("\n[*] stopping the running stage and releasing the image; this can take a minute\n")
     pipeline = Pipeline(cfg, option, brand, say)
     failures = []
     try:
@@ -125,7 +127,15 @@ def main(argv=None):
         except qemu.QemuError as e:
             say.error("Error: %s" % e)
             return int(e.code)
-        for path in firmware_list(firmware):
+
+        def unreadable(e):
+            say.error("cannot read directory %s: %s" % (e.filename, e.strerror))
+            failures.append(ExitCode.EXTRACTION)
+        paths = firmware_list(firmware, unreadable)
+        if not paths and not failures:
+            say.error("no firmware file in %s" % firmware)
+            return int(ExitCode.USAGE)
+        for path in paths:
             code = pipeline.run_firmware(path)
             if code != ExitCode.OK:
                 failures.append(code)

@@ -1,6 +1,7 @@
 """Unit and HTTP API tests for the FirmAE Web GUI (gui/)."""
 
 import http.client
+import http.cookiejar
 import io
 import json
 import os
@@ -17,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+import firmae
 from gui import config_io, docker_mgr, inspector, runner, security, server, upload
 from gui.__main__ import main
 from gui.runner import Job, JobManager, describe_exit_code, windows_to_wsl_path
@@ -101,17 +103,27 @@ def fake_workspace(tmp_path):
 
 
 @pytest.fixture
-def gui_server(fake_workspace):
+def gui_server(fake_workspace, monkeypatch):
+    """A running panel. urllib requests are those of the page in a browser that is signed in."""
     srv = FirmAEHTTPServer(("127.0.0.1", 0), root=str(fake_workspace), csrf_token="testtoken123")
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
+    browser = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    monkeypatch.setattr(urllib.request, "_opener", browser)
     try:
+        with browser.open(srv.login_url, timeout=10) as resp:
+            key = re.search(r"url=/#key=([^\"]+)\"", resp.read().decode("utf-8")).group(1)
+        browser.addheaders.append(("X-FirmAE-Token", key))       # unless a request has its own
         yield f"http://127.0.0.1:{port}", srv
     finally:
         srv.jobs.shutdown_all()
         srv.shutdown()
         srv.server_close()
+
+
+def session_cookie(srv):
+    return "%s=%s" % (srv.cookie_name, srv.session)
 
 
 def _http_json(url, method="GET", body=None, headers=None):
@@ -152,6 +164,10 @@ def test_security_validation(tmp_path):
 
     assert security.sanitize_filename("../../evil file$(id).bin") == "evil_file__id_.bin"
     assert security.sanitize_filename("..hidden") == "hidden"
+    # Windows drops these dots and spaces: "readme.md." would replace the README
+    assert security.sanitize_filename("readme.md.. ") == "readme.md"
+    assert security.sanitize_filename("a" * 179 + ".bin") == "a" * 179
+    assert security.sanitize_filename("...") == ""
 
     base = tmp_path / "base"
     base.mkdir()
@@ -319,9 +335,8 @@ def test_runner_command_validation(fake_workspace):
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups")
 @pytest.mark.parametrize("runner_name, kind, grace", [
-    ("docker", "emulation", 60), ("docker", "docker_build", 10), ("local", "emulation", 10)])
-def test_stop_gives_a_docker_run_the_time_to_remove_its_container(fake_workspace, monkeypatch, repo_root,
-                                                                  runner_name, kind, grace):
+    ("docker", "emulation", 200), ("docker", "docker_build", 10), ("local", "emulation", 330)])
+def test_stop_gives_a_job_the_time_to_clean_up(fake_workspace, monkeypatch, runner_name, kind, grace):
     sent, waits, killed = [], [], threading.Event()
 
     class Proc:
@@ -343,9 +358,41 @@ def test_stop_gives_a_docker_run_the_time_to_remove_its_container(fake_workspace
     assert jobs.stop_job("j1") == (True, "Termination signal sent")
     assert killed.wait(10)
     assert waits == [grace] and sent == [(4242, signal.SIGTERM), (4242, signal.SIGKILL)]
-    # longer than docker-helper.py's stop_core: the polls, then `docker stop` (10 s)
-    m = re.search(r"^    STOP_GRACE_SECONDS = ([0-9]+)$", (repo_root / "docker-helper.py").read_text(), re.M)
-    assert runner.DOCKER_STOP_GRACE >= 2 * int(m.group(1)) + 10
+
+
+def test_grace_covers_the_slowest_stop_of_the_pipeline(repo_root):
+    """The stage that runs, then the release of the image; neither ends on SIGKILL."""
+    def seconds(path, name):
+        text = (repo_root / path).read_text(encoding="utf-8")
+        return int(re.search(r"^%s = ([0-9]+)\b" % name, text, re.M).group(1))
+    stage, release, kill = (seconds("firmae/pipeline.py", "STAGE_GRACE"), sum(
+        seconds("firmae/pipeline.py", name) for name in ("RELEASE_TIMEOUT", "RELEASE_GRACE")),
+        seconds("scripts/procgroup.py", "KILL_WAIT"))
+    assert stage + kill + release + kill <= runner.STOP_GRACE
+
+
+def test_docker_grace_covers_the_slowest_stop_of_the_helper(monkeypatch, repo_root):
+    """docker-helper.py's stop_core() with a Docker that needs almost all the time it gets."""
+    text = (repo_root / "docker-helper.py").read_text(encoding="utf-8")
+    grace, stop = (int(re.search(r"^    %s = ([0-9]+)$" % name, text, re.M).group(1))
+                   for name in ("STOP_GRACE_SECONDS", "STOP_TIMEOUT"))
+    clock = [0.0]
+
+    class Time:
+        @staticmethod
+        def monotonic():
+            return clock[0]
+
+        @staticmethod
+        def sleep(seconds):
+            clock[0] += seconds
+
+    def in_container(argv, timeout):
+        clock[0] += timeout - 0.1
+        return 0                                    # the pipeline is still there
+    monkeypatch.setattr(firmae, "time", Time)
+    firmae.wind_down(in_container, grace)
+    assert 100 < clock[0] + stop <= runner.DOCKER_STOP_GRACE
 
 
 def test_wsl_command_line_carries_the_database_settings(fake_workspace, monkeypatch):
@@ -464,11 +511,11 @@ def test_exit_code_3_names_the_service_account(repo_root):
 def test_http_api_endpoints_and_csrf(gui_server, fake_workspace):
     base, _ = gui_server
 
-    # Index HTML embeds CSRF token
+    # The page itself does not hold the key: the cookie is enough to get it
     with urllib.request.urlopen(base + "/", timeout=10) as resp:
         html = resp.read().decode("utf-8")
         assert resp.status == 200
-        assert "testtoken123" in html
+        assert "FirmAE" in html and "testtoken123" not in html
         assert resp.headers.get("X-Frame-Options") == "DENY"
 
     # GET endpoints
@@ -487,9 +534,10 @@ def test_http_api_endpoints_and_csrf(gui_server, fake_workspace):
     assert st == 200
     assert data["matrix"]["gpio"]["failing"] == 1
 
-    # CSRF protection rejects missing token
-    st, _ = _http_json(base + "/api/config", method="PUT", body={"FIRMAE_BOOT": False})
-    assert st == 403
+    # Rejected without the key
+    st, _ = _http_json(base + "/api/config", method="PUT", body={"FIRMAE_BOOT": False},
+                       headers={"X-FirmAE-Token": ""})
+    assert st == 401
 
     # Cross-origin rejected even with valid token
     st, _ = _http_json(
@@ -555,7 +603,7 @@ def test_sse_live_job_streaming(gui_server):
     )
     job_id = summary["id"]
 
-    with urllib.request.urlopen(f"{base}/api/jobs/{job_id}/stream", timeout=10) as resp:
+    with urllib.request.urlopen(f"{base}/api/jobs/{job_id}/stream?ticket={summary['ticket']}", timeout=10) as resp:
         assert resp.status == 200
         assert "text/event-stream" in resp.headers.get("Content-Type", "")
         raw = resp.read().decode("utf-8")
@@ -633,7 +681,7 @@ def test_incomplete_upload_preserves_existing_file(gui_server, fake_workspace, m
     path = folder / "sample.bin"
     path.write_bytes(b"previous firmware")
     body = _multipart_body(b"new firmware") if multipart else b"new firmware"
-    headers = {"X-FirmAE-Token": "testtoken123", "X-Firmware-Filename": path.name}
+    headers = {"X-FirmAE-Token": "testtoken123", "X-Firmware-Filename": path.name, "Cookie": session_cookie(srv)}
     if multipart:
         headers["Content-Type"] = "multipart/form-data; boundary=example"
     if not short_length:
@@ -709,7 +757,7 @@ def test_docker_operations_require_labeled_container_id(monkeypatch):
         if args[0] == "ps":
             assert "--no-trunc" in args
             assert args[args.index("--filter") + 1] == "label=org.firmae.managed=true"
-            return 0, json.dumps({"Names": "sample", "ID": full_id, "Image": "fcore"}), ""
+            return 0, json.dumps({"Names": "sample", "ID": full_id, "Image": "fcore", "State": "exited"}), ""
         return 0, "ok", ""
 
     monkeypatch.setattr(docker_mgr, "docker_available", lambda: True)

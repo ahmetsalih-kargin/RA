@@ -13,10 +13,28 @@ docker ps -aq --filter ancestor=fcore | xargs -r docker rm -f
 # FirmAE leftover on this host" tool -- like the fcore containers above -- and
 # a container's paths (/work/FirmAE/...) are not this checkout's SCRATCH_DIR.
 # It stops no processes.
-findmnt -rn -o TARGET | grep -E '/scratch/[0-9]+/image$' | sort -r | while read -r MNT; do
-    sudo umount "${MNT}"
+# The paths come from the kernel: findmnt and losetup escape or split those with
+# spaces or characters outside ASCII, which then match nothing.
+MOUNTINFO=/proc/self/mountinfo
+SYS_BLOCK=/sys/block
+LC_ALL=C        # paths are bytes here, valid text or not
+
+MNTS=()
+mapfile -t MOUNTS < "${MOUNTINFO}"
+for LINE in "${MOUNTS[@]}"; do
+    read -r _ _ _ _ MNT _ <<< "${LINE}"
+    # space, tab, newline and backslash are octal there (\040); printf wants \0040
+    printf -v MNT %b "${MNT//\\/\\0}"
+    [[ "${MNT}" =~ /scratch/[0-9]+/image$ ]] && MNTS+=("${MNT}")
 done
-losetup -l -n -O NAME,BACK-FILE | awk '$2 ~ /\/scratch\/[0-9]+\/image\.raw$/ {print $1}' |
-while read -r LOOP; do
-    sudo losetup -d "${LOOP}"
+for (( i=${#MNTS[@]}-1; i>=0; i-- )); do        # the latest mount first
+    sudo umount "${MNTS[i]}"
+done
+
+IMAGE_RE='/scratch/[0-9]+/image\.raw( \(deleted\))?$'
+for FILE in "${SYS_BLOCK}"/loop*/loop/backing_file; do
+    IMAGE=$(cat "${FILE}" 2> /dev/null)
+    [[ "${IMAGE}" =~ ${IMAGE_RE} ]] || continue
+    LOOP=${FILE#"${SYS_BLOCK}"/}
+    sudo losetup -d "/dev/${LOOP%%/*}"
 done

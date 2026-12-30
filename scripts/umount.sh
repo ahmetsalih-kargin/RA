@@ -12,7 +12,7 @@ else
     exit 1
 fi
 
-if check_number $1; then
+if check_number "${1-}"; then
     echo "Usage: umount.sh <image ID>"
     exit 1
 fi
@@ -24,16 +24,16 @@ if check_root; then
 fi
 
 echo "----Running----"
-WORK_DIR=`get_scratch ${IID}`
 IMAGE=`get_fs ${IID}`
 IMAGE_DIR=`get_fs_mount ${IID}`
 
-DEVICE=`get_device`
-
 echo "----Unmounting----"
-umount "${DEVICE}"
+if mountpoint -q "${IMAGE_DIR}"; then
+    umount "${IMAGE_DIR}"
+fi
 
 echo "----Disconnecting Device File----"
-kpartx -d "${IMAGE}"
-losetup -d "${DEVICE}" &>/dev/null
-dmsetup remove $(basename "${DEVICE}") &>/dev/null
+# exactly the loop devices of this image (as in delete.sh)
+for LOOP in `losetup -j "${IMAGE}" | cut -d: -f1`; do
+    del_partition "${LOOP}"
+done

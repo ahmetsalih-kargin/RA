@@ -12,8 +12,10 @@ mount/umount, del_partition, iptables, the complete QEMU argv and
 environment, QEMU's parent PID), stdout/stderr, the exit status, the files
 written into the image and the firewall state afterwards.
 
-One difference is intended: the firewall rules are applied before the TAP
-devices exist, so the firewall calls and the others are compared separately.
+Intended differences: the firewall rules are applied before the TAP devices
+exist, so the firewall calls and the others are compared separately; the host
+gets a route to the guest's address only, not to its /24; gdb's port is open on
+the loopback address only.
 """
 
 import importlib.util
@@ -212,6 +214,21 @@ def test_old_run_sh_and_new_emulate_sh_do_exactly_the_same(
         assert c.count("-netdev tap,") == c.count(",script=no,downscript=no")
     assert not any("downscript" in c for c in a["calls"])
     b["calls"] = [c.replace(",script=no,downscript=no", ",script=no") for c in b["calls"]]
+    # gdb's port only on the loopback address
+    if variant == "run_boot.sh":
+        assert any(c.startswith("qemu args -s -S ") for c in a["calls"])
+        a["calls"] = [c.replace("qemu args -s -S ", "qemu args -gdb tcp:127.0.0.1:1234 -S ") for c in a["calls"]]
+        a["calls"] = [re.sub(r"^qemu argc (\d+)$", lambda m: "qemu argc %d" % (int(m.group(1)) + 1), c)
+                      for c in a["calls"]]
+    # The TAP gets a route to its guest only (the peer of its address), not to
+    # the guest's /24, for which the old script needed a second route without
+    # FIRMAE_NET. Before that a look at the host's own routes.
+    peers = re.compile(r"^ip addr add (\S+) peer (\S+) dev (\S+)$")
+    added = [peers.match(c).groups() for c in b["calls"] if c.startswith("ip addr add ")]
+    assert [guest for _, guest, _ in added] == [net[0] for net in args[1]][:len(added)]
+    b["calls"] = [peers.sub(r"ip addr add \1/24 dev \3", c) for c in b["calls"] if not c.startswith("ip -4 route get ")]
+    a["calls"] = [c for c in a["calls"] if not c.startswith("ip route add ")]
+    a["output"] = re.sub(r"Adding route to .*\n", "", a["output"])
     if layout == "no_network":
         # A guest without a TAP should not require a host firewall.
         assert b["isolation"] is None

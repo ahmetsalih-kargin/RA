@@ -5,6 +5,7 @@ directory, so the order of the steps, the cleanup on every exit path and the
 symlink handling can be checked."""
 
 import contextlib
+import errno
 import os
 import signal
 import stat
@@ -252,6 +253,53 @@ def test_tarball_already_in_the_work_dir_is_used(world):
     os.rename(str(world.images / "1.tar.gz"), str(world.work / "1.tar.gz"))
     world.build()
     assert (world.mnt / "etc/rcS").exists()
+
+
+def test_a_truncated_copy_in_the_work_dir_is_not_used(world):
+    """Older versions copied in place: what an interrupted copy left was used by
+    every later run (`tar: Unexpected EOF`) until somebody deleted it."""
+    world.work.mkdir(parents=True)
+    whole = (world.images / "1.tar.gz").read_bytes()
+    (world.work / "1.tar.gz").write_bytes(whole[:len(whole) // 2])
+    world.build()
+    assert (world.mnt / "etc/rcS").exists()
+
+
+@pytest.mark.parametrize("how", ["disk full", "ctrl-c", "sigkill"])
+def test_an_interrupted_copy_is_never_taken_for_the_tarball(world, monkeypatch, how):
+    whole = (world.images / "1.tar.gz").read_bytes()
+
+    def interrupted(*files):
+        """shutil.copyfile (paths) or copyfileobj (files), up to the middle."""
+        dst = open(files[1], "wb") if isinstance(files[1], str) else files[1]
+        dst.write(whole[:len(whole) // 2])
+        dst.flush()
+        if how == "sigkill":
+            os.kill(os.getpid(), signal.SIGKILL)
+        raise KeyboardInterrupt if how == "ctrl-c" else OSError(errno.ENOSPC, "No space left on device")
+
+    def first_run():
+        with monkeypatch.context() as m:
+            m.setattr(image.shutil, "copyfile", interrupted)
+            m.setattr(image.shutil, "copyfileobj", interrupted)
+            world.build()
+
+    if how == "sigkill":
+        pid = os.fork()
+        if pid == 0:
+            try:
+                first_run()
+            finally:
+                os._exit(1)
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -signal.SIGKILL
+    else:
+        with pytest.raises((KeyboardInterrupt, OSError)):
+            first_run()
+        assert os.listdir(str(world.work)) == []
+    assert not (world.work / "1.tar.gz").exists()
+    world.build()
+    assert (world.mnt / "etc/rcS").exists()
+    assert [n for n in os.listdir(str(world.work)) if ".tar.gz" in n] == []
 
 
 def test_missing_tarball(world):

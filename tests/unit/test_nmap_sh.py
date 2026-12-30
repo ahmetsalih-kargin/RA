@@ -25,7 +25,7 @@ def env(repo_root, tmp_path):
     (bindir / "nmap").write_text(
         '#!/bin/sh\necho "$@" > "%s"\n'
         'while [ $# -gt 0 ]; do [ "$1" = -oA ] && echo "<nmaprun/>" > "$2.xml"; shift; done\n'
-        'echo "Nmap done"\n' % calls)
+        'echo "Nmap done"\nexit "${NMAP_RC:-0}"\n' % calls)
     for f in bindir.iterdir():
         f.chmod(0o755)
     e = dict(os.environ, PATH="%s:%s" % (bindir, os.environ["PATH"]))
@@ -60,3 +60,36 @@ def test_no_ip_and_bad_iid_fail_cleanly(env):
     assert res.returncode == 1 and "no target IP" in res.stdout
     res = run(root, e, "1;id", "1.2.3.4")
     assert res.returncode == 1 and not calls.exists()
+
+
+def old_reports(root):
+    work = root / "scratch/1"
+    (work / "analysis_log").mkdir()
+    reports = [work / ("nmap-basic-tcp." + s) for s in ("xml", "nmap", "gnmap", "txt")]
+    reports.append(work / "analysis_log/nmap_log.txt")
+    for r in reports:
+        r.write_text("<nmaprun>of an earlier scan</nmaprun>")
+    return reports
+
+
+def test_report_of_a_failed_nmap_is_not_used(env):
+    root, e, _ = env
+    report = old_reports(root)[-1]
+    res = run(root, dict(e, NMAP_RC="3"), "1", "192.0.2.1")
+    assert res.returncode == 3 and "nmap failed with status 3" in res.stdout
+    assert not report.exists()
+
+
+def test_old_report_is_gone_when_nmap_does_not_run(env):
+    root, e, calls = env
+    reports = old_reports(root)
+    assert run(root, e, "1").returncode == 1                # no target address
+    assert not calls.exists() and not [r for r in reports if r.exists()]
+
+
+def test_old_report_is_not_taken_for_a_missing_one(env, tmp_path):
+    root, e, _ = env
+    report = old_reports(root)[-1]
+    (tmp_path / "bin/nmap").write_text("#!/bin/sh\nexit 0\n")
+    res = run(root, e, "1", "192.0.2.1")
+    assert res.returncode == 1 and "no XML report" in res.stdout and not report.exists()

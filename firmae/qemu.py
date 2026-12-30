@@ -176,8 +176,9 @@ def build_initial_argv(arch, iid, qemu_init, *, firmae_net, firmae_nvram, firmae
 
 def initial_env(arch, environ):
     """Environment of the QEMU process: the caller's, plus QEMU_AUDIO_DRV=none
-    for ARM only (the MIPS scripts never set it)."""
-    env = dict(environ)
+    for ARM only (the MIPS scripts never set it), without the database password:
+    QEMU runs the firmware."""
+    env = {k: v for k, v in environ.items() if k not in ("FIRMAE_DB_PASSWORD", "PGPASSWORD")}
     if arch == "armel":
         env["QEMU_AUDIO_DRV"] = "none"
     return env

@@ -243,9 +243,9 @@ varsayılmaz). `metrics.py` her aşama sonunda QEMU RSS, CPU süresi, açık fd 
 | Kod | Anlam | Bugünkü `result` metni (korunur) |
 |---|---|---|
 | 0 | Başarılı (check modunda web erişilebilir) | `true` |
-| 2 | Kullanım hatası | — |
+| 2 | Kullanım hatası: yanlış argüman veya ayar, belirlenemeyen marka, `./run.sh` için boş dizin, `docker-helper.py` için bulunamayan firmware dosyası | — |
 | 3 | Root yetkisi yok / yapılandırma bulunamadı / geçerli `firmae-qemu` hesabı veya `setpriv` yok | — |
-| 10 | Çıkarım başarısız | `extraction fail` |
+| 10 | Çıkarım başarısız, firmware dosyası veya dizini okunamıyor, çıkarım bellek sınırına takıldı veya çıkarım hesabı kullanılamıyor | `extraction fail` (arşiv oluşmadığında) |
 | 11 | IID alınamadı (DB boş döndü) | — |
 | 12 | Veritabanına ulaşılamadı / sorgu hatası | — |
 | 20 | Mimari tespit edilemedi / desteklenmiyor | `get architecture fail` / `not valid architecture : X` |
@@ -253,14 +253,19 @@ varsayılmaz). `metrics.py` her aşama sonunda QEMU RSS, CPU süresi, açık fd 
 | 40 | Ağ çıkarımı başarısız | — (yeni) |
 | 50 | Emülasyon erişilemez (web yok). Analizde: emülasyon çalışmıyor veya web yanıt vermiyor (bkz. §12.5) | `false` |
 | 60 | Analiz reddedildi (DHCP imajı, sınırlandırılamayan konuk adresi) veya analiz araçları çalışamadı (başarısız analiz adımları bu kodu üretmez, bkz. §12.5) | — |
-| 75 | Başka bir FirmAE çalıştırması bu firmware'i/imajı işliyor (`BUSY`, atlanır) | — |
-| 124 | Timeout | — |
-| 130 / 143 | Kullanıcı iptali (SIGINT) / SIGTERM | — |
-| 1 | Beklenmeyen iç hata (traceback log dosyasında) | — |
+| 75 | Başka bir FirmAE çalıştırması bu firmware'i/imajı işliyor (`BUSY`, atlanır), çıkarım hesabını başka bir koşu kullanıyor veya `FIRMAE_SLOT_TIMEOUT` içinde yer açılmadı | — |
+| 124 | Timeout: bir aşama süre sınırını aştı veya `docker-helper.py` beklemekten vazgeçti | — |
+| 129 / 130 / 143 | SIGHUP / kullanıcı iptali (SIGINT) / SIGTERM | — |
+| 1 | Beklenmeyen iç hata (traceback log dosyasında), kilit veya çıktı dizini hatası. `docker-helper.py` için ayrıca Docker'a ulaşılamaması, geçersiz Docker ayarı, boş dizin veya liste ve bilinmeyen çıkış durumu | — |
+
+`docker-helper.py` konteynerdeki `run.sh` komutunun kodunu iletir ve nedeni günlük yoluyla birlikte tek satırda yazar. Analiz adımlarının `steps` dosyasındaki kodları ayrıdır (§12.5).
 
 Dizin (toplu) modunda her firmware bağımsızdır; bir firmware'in hatası diğerlerini durdurmaz.
 Sürecin exit code'u, en az bir firmware başarısızsa sıfırdan farklıdır (**davranış
-değişikliği**, bkz. `REFACTORING_PLAN.md`).
+değişikliği**, bkz. `REFACTORING_PLAN.md`). Beklenmeyen bir Python hatası da yalnızca o
+firmware'i 1 ile bitirir, sıradaki firmware ile devam edilir. Ctrl-C, SIGTERM ve SIGHUP
+bütün koşuyu bitirir. Kaynaklar serbest bırakılırken gelen ikinci sinyal temizliği yarıda
+kesmez. `nohup` ile yok sayılan SIGHUP yok sayılmaya devam eder.
 
 **Log formatı:**
 ```
@@ -270,6 +275,33 @@ değişikliği**, bkz. `REFACTORING_PLAN.md`).
 - Dış komutların stdout **ve** stderr'i aşama log dosyalarına gider (bugünkü
   `tar2db.log`, `makeImage.log`, `makeNetwork.log` adları korunur).
 - Parola ve bağlantı dizesi loglanmaz.
+- Dosya adlarındaki denetim karakterleri konsolda ve `firmae.log` içinde `?`, UTF-8 olmayan
+  baytlar `\xNN` olarak yazılır.
+
+**Çıktıların sahibi (26 Aralık 2026).** İmaj kimliği veritabanından gelir ve başka bir firmware'e
+geçebilir. `firmae/pipeline.py` bu yüzden firmware'in md5 değerini `scratch/<IID>/firmware.md5` ve
+`images/<IID>.md5` dosyalarına yazar.
+
+1. `_claim_image` imaj kilidini alır ve eski çıktıları denetler. Çıkarım hesabıyla (root akışının
+   varsayılanı) bu, çıkarım başlamadan önce olur.
+2. Çıktılar başka bir firmware'e aitse `_set_aside` onları `scratch/<IID>.replaced-<tarih>-<saat>/`
+   ve `images/<IID>.replaced-<tarih>-<saat>.*` adlarına taşır. Yalnızca `image.raw` ve arşivin
+   `scratch/` altındaki kopyası silinir. Bunun için iki md5 kaydı da aynı olmalıdır. İmajın dosya
+   sistemi bağlı kalmışsa, QEMU'su çalışıyorsa veya loop aygıtı duruyorsa hiçbir şey taşınmaz ve
+   koşu 1 ile biter.
+3. md5 kaydı olmayan eski çıktılar, kayıtlı ad firmware adıyla aynıysa ve veritabanı çıkarımı
+   tamamlanmış gösteriyorsa bu firmware'e ait sayılır. Aynı adlı başka bir firmware'in kayıtsız
+   çıktıları ayırt edilemez.
+4. `image.raw` yoksa imaj arşivden yeniden oluşturulur. Eski `result`, `web`, `ping`, ağ dosyaları
+   ve `run.sh` önce silinir.
+
+Hiçbir betik `.replaced-` çıktılarını silmez. `scripts/emulate.sh` böyle bir dizindeki `run.sh`
+betiğini çalıştırmaz ve geri taşıma yolunu yazar.
+
+**Ağ aşamasının süresi.** Süre sınırı `scratch/<IID>/init` içindeki açılış adaylarının sayısıyla
+artar, en çok 6 saat olur. Tek bir adayın gereken süresi bu sınır için kısaltılmaz.
+`FIRMAE_TIMEOUT_NETWORK` hesaplanan sınırın yerine geçer. Firmware'in getirdiği adaylardan en çok
+16'sı ve FirmAE'nin kendi `preInit.sh` betiği denenir.
 
 ---
 
@@ -291,10 +323,12 @@ disk, NIC modeli) `firmae.config`'teki `get_*` fonksiyonlarının birebir karş�
 
 > **Gerçek durum (Faz 4.3–4.5, asgari kapsam, 2026-11-17 gerçek emülasyonla ölçüldü):**
 >
-> - **`run.sh` ve `emulation.conf` (4.4).** `makeNetwork.py` artık Bash üretmez. `scratch/<IID>/run.sh` sabit bir sarmalayıcıdır (bayt bayt `tests/fixtures/generated/run_sh_wrapper.expected`); statik `scripts/emulate.sh`'yi `exec` eder, yani emülasyonun pid'i `check_emulation`/`run_mode.sh`'nin başlattığı pid olarak kalır (araya süreç girmez). İmaja bağlı her şey `scratch/<IID>/emulation.conf` içindedir: `KEY=value` satırları `FORMAT`, `IID`, `ARCH`, `ENDIAN`, `NETWORK_TYPE`, `NET_BRIDGE`, `NET_INTERFACE`, `QEMU_INIT`, `GEN_FIRMAE_NET` ve tekrarlanabilen `NET=`, `NIC=`, `HOSTFWD=` kayıtları. Dosya seri logdan türeyen değerler taşıdığı ve betik root çalıştığı için **asla `source`/`eval` edilmez**: Python (yazarken ve okurken) ve Bash (`emulate.sh`) aynı katı dilbilgisiyle satırları açık karakter listeleriyle doğrular, değerler hep tırnaklı genişletilir; ayrıştırılamayan dosya hiçbir şeye dokunulmadan çıkış 1 ile durdurulur. `run.sh`/`emulation.conf` yazılırken symlink hedefleri reddedilir. `firmae/pipeline.py`, `run.sh` bu sarmalayıcıyla birebir aynı değilse veya `emulation.conf` yoksa önce eski `result` dosyasını, sonra `web`, `ping` ve bu iki dosyayı siler ve imajı yeniden oluşturur (`_emulation_is_current`). Böylece yarıda kalan bir yeniden oluşturma eski `true` sonucuyla başarılı görünmez. Check modu, `result` zaten `true` ise bu denetimden önce biter. Tam Python başlatıcı (seçenek B) **yapılmadı**.
-> - **`check_emulation` (4.5).** `scripts/check_emulation.sh` ince sarmalayıcıdır; süreç olarak `firmae/check.py` çalışır (artık arada bir `check_emulation.sh` bash'i kalmaz). Süreç yardımcıları `firmae/procutil.py`, DHCP web denetimi `firmae/hostfwd.py`. Bash `check_network`/`qemu_pids`/`hostfwd_check.sh` `run_mode.sh` için korunur; Python ile eşdeğerlik `tests/unit/test_check_py.py` ile sabitlenmiştir. Durum dosyaları `O_NOFOLLOW`/`O_EXCL` ile yazılır, başlangıçta eski `ping`/`time_ping`/`ip`/`web`/`time_web`/`ended_early` silinir. `run.sh` bitmiş ve bu imajın QEMU'su kalmamışsa denetim süre dolmadan durur. Web denetimi başarılı olmadıysa `ended_early` dosyasına `run.sh` çıkış durumu ve `emulation.log` dosyasının son 1 MiB'ında tanınan neden yazılır; işlem hattı bunu `Web unreachable` iletisine ekler.
+> - **`run.sh` ve `emulation.conf` (4.4).** `makeNetwork.py` artık Bash üretmez. `scratch/<IID>/run.sh` sabit bir sarmalayıcıdır (bayt bayt `tests/fixtures/generated/run_sh_wrapper.expected`); statik `scripts/emulate.sh`'yi `exec` eder, yani emülasyonun pid'i `check_emulation`/`run_mode.sh`'nin başlattığı pid olarak kalır (araya süreç girmez). İmaja bağlı her şey `scratch/<IID>/emulation.conf` içindedir: `KEY=value` satırları `FORMAT`, `IID`, `ARCH`, `ENDIAN`, `NETWORK_TYPE`, `NET_BRIDGE`, `NET_INTERFACE`, `QEMU_INIT`, `GEN_FIRMAE_NET` ve tekrarlanabilen `NET=`, `NIC=`, `HOSTFWD=` kayıtları. Dosya seri logdan türeyen değerler taşıdığı ve betik root çalıştığı için **asla `source`/`eval` edilmez**: Python (yazarken ve okurken) ve Bash (`emulate.sh`) aynı katı dilbilgisiyle satırları açık karakter listeleriyle doğrular, değerler hep tırnaklı genişletilir; ayrıştırılamayan dosya hiçbir şeye dokunulmadan çıkış 1 ile durdurulur. `run.sh`/`emulation.conf` yazılırken symlink hedefleri reddedilir. `firmae/pipeline.py`, `run.sh` bu sarmalayıcıyla birebir aynı değilse veya `emulation.conf` yoksa önce eski `result` dosyasını, sonra `web`, `ping` ve bu iki dosyayı siler ve imajı yeniden oluşturur (`_emulation_is_current`). Böylece yarıda kalan bir yeniden oluşturma eski `true` sonucuyla başarılı görünmez. Check modu, `result` zaten `true` ise ve `image.raw` duruyorsa bu denetimden önce biter. Tam Python başlatıcı (seçenek B) **yapılmadı**.
+> - **`check_emulation` (4.5).** `scripts/check_emulation.sh` ince sarmalayıcıdır; süreç olarak `firmae/check.py` çalışır (artık arada bir `check_emulation.sh` bash'i kalmaz). Süreç yardımcıları `firmae/procutil.py`, DHCP web denetimi `firmae/hostfwd.py`. Bash `check_network`/`qemu_pids`/`hostfwd_check.sh` `run_mode.sh` için korunur; Python ile eşdeğerlik `tests/unit/test_check_py.py` ile sabitlenmiştir. Durum dosyaları `O_NOFOLLOW`/`O_EXCL` ile yazılır, başlangıçta eski `ping`/`time_ping`/`ip`/`web`/`time_web`/`ended_early` silinir. `run.sh` bitmiş ve bu imajın QEMU'su kalmamışsa denetim süre dolmadan durur. Web denetimi başarılı olmadıysa `ended_early` dosyasına `run.sh` çıkış durumu ve `emulation.log` dosyasının son 1 MiB'ında tanınan neden yazılır; işlem hattı bunu `Web unreachable` iletisine ekler. Ping ve web istekleri bu imajın TAP aygıtına bağlanır, proxy ayarlarını kullanmaz ve yanıt yalnızca bu imajın QEMU'su yanıttan önce ve sonra çalışıyorsa sayılır.
 > - **`makeImage` (4.3).** `scripts/makeImage.sh` ince sarmalayıcıdır; iş `firmae/image.py` içindedir ve aynı dış araçları (losetup, kpartx, mkfs, mount, tar, chroot) çağırır; yerel loop/mount/`tarfile` (seçenek B) **yapılmadı**. Her dış komut kendi **koruma süreç grubunda** (ek bir `/bin/sh` bekçisi; stdin `/dev/null`, `PR_SET_PDEATHSIG`) çalışır; ebeveyn SIGKILL ile ölürse chroot/tar çocukları yetim kalmaz. Temizlik bütçesi en çok **47 sn** (umount 10 sn, sonra `umount -l`, ...) ve boru hattının `STAGE_GRACE = 60` sn'sinin altında kalır (`test_cleanup_fits_in_the_pipeline_grace`). Host tarafı yazmalar (`init`, `service`, `/firmadyne/*`, `/bin/a`) `resolve_in_root` + `O_NOFOLLOW`/`O_EXCL` ile fd tabanlı yapılır. **25 Aralık 2026'dan beri** `inferFile.sh` ve `fixImage.sh` chroot adımları `unshare --pid --net --ipc` altında, sabit bir ortamla ve `no_new_privs` ile çalışır. `inferFile.sh` yalnızca `DAC_OVERRIDE` ve `FOWNER`, `fixImage.sh` ayrıca `FSETID` ve `MKNOD` yetkilerini taşır. Bağlama ad alanı ayrılmaz. `unshare` zorunludur (SECURITY.md S34).
 > - **TAP yalıtımı.** `scripts/emulate.sh` kuralları TAP aygıtını oluşturmadan önce kurar. Konuktan gelen IPv6 paketlerinin tümü ve yönlendirilecek paketler düşürülür. IPv4'te ana makine yalnızca kendi açtığı bağlantılara ait paketleri kabul eder. `scratch/<IID>/isolation` dosyasındaki `dropped` sayaçları düşürülen tüm giriş paketlerini sayar (SECURITY.md S36).
+> - **Konuğun yolu (26 Aralık 2026).** TAP adresi `ip addr add <ana makine> peer <konuk>` ile verilir. Çekirdek artık bütün `/24` ağı için değil, yalnızca konuğun tek adresi için yol ekler. Ana makinenin kendi ağı bu adresi kapsıyorsa veya başka bir imajın analizi adresi tutuyorsa yol hiç eklenmez ve bir `Note:` satırı yazılır. O durumda konuğa yalnızca FirmAE'nin TAP aygıtına bağlı web denetimi ulaşır.
+> - **Boot modu.** QEMU `-gdb tcp:127.0.0.1:1234 -S` ile başlar. gdb portu yalnızca ana makineden erişilebilir.
 
 **Port keşfi (`findPorts`, Faz 2.10):** seri logdaki `inet_bind` satırları iki biçimde okunur: gerçek 4.1 çekirdek biçimi (`inet_bind[PID: n (ad)]: proto:SOCK_X, port:N`; adres loglanmaz, `0.0.0.0` varsayılır) ve eski biçim (`ip:port: 0x<adres>:<port>`). Port 0 (çekirdek seçer) ve >= 32768 (geçici/ephemeral aralık) atılır; (proto, port) çiftine göre tekrarlar elenir, ilk bind sırası korunur; en çok `MAX_PORTS=256`. `hostfwd` için ayrıca 80/443 çıkarılır ve en çok `MAX_FORWARD_PORTS=32` ek port iletilir.
 
@@ -640,10 +674,13 @@ ve `scratch/IID/tmp` karşılaştırılır; fark sıfır olmalıdır.
 - Windows/WSL: Docker Desktop'ın ilgili WSL dağıtımı için entegrasyonu açık olmalıdır (Ubuntu için açıldı; ayar dosyasının yedeği tutuldu).
 - `docker-helper.py` konteynerdeki bağlama ve ağ kurulumuna `SYS_ADMIN` ve `NET_ADMIN`, DHCP imajlarının port sahipliği denetimine `SYS_PTRACE` verir. `FIRMAE_DOCKER_PRIVILEGED=1` reddedilir. Proje dizini ve firmware girdisi salt okunur, iki çıktı dizini yazılabilir bağlanır.
 - Veritabanı portu `FIRMAE_DB_PORT` ile verilir (varsayılan libpq varsayılanı/`PGPORT`). Konteynerdeki adres `FIRMAE_DOCKER_DB_HOST` ile verilir. Boşsa `172.17.0.1` kullanılır (`firmae.config`). Docker Desktop'ta WSL içindeki PostgreSQL için `host.docker.internal` gerekir, Docker Desktop otomatik algılanmaz. `docker-helper.py` ve panel değeri `firmae/dbhost.py` ile denetler. Ana makine tarafı her zaman `127.0.0.1` kullanır.
-- İşlem hattı konteynerde veritabanı bağlantısını marka sorgusundan önce denetler. Bağlantı kurulamazsa `-ec` ve `-ea` koşularında yardımcı adresi, portu ve nedeni bildirip 1 ile çıkar. İmajın önceki sonuçları korunur. Terminaldeki `-er` koşusunda hata yalnızca `scratch/<firmware>.log` dosyasına yazılır ve yardımcı 0 ile çıkar.
+- İşlem hattı konteynerde veritabanı bağlantısını marka sorgusundan önce denetler. Bağlantı kurulamazsa `-ec` ve `-ea` koşularında yardımcı adresi, portu ve nedeni bildirip 12 ile çıkar. İmajın önceki sonuçları korunur. Terminaldeki `-er` koşusunda hata günlüğe yazılır. Yardımcı onu ve çıkış kodunu kabuk kapatılınca bildirir.
+- Konteyner adı `docker<sıra>_<dosya adı>_<8 onaltılık basamak>` biçimindedir. Dosya adının en çok 60 karakteri kullanılır, izin verilmeyen karakterler `_` olur. Yardımcı yalnızca kendi başlattığı konteynerleri durdurur. `-c` ve `-s` yalnızca `org.firmae.managed=true` etiketli konteynerleri seçer.
+- `-ec`, `-ea` ve terminaldeki `-er` koşularının günlüğü `scratch/<konteyner>.log` dosyasıdır ve yolu başlarken yazılır. İmaj kimliği belliyse `-ec` ve `-ea` günlüğü `scratch/<IID>/<firmware>.log` adına taşınır. `FIRMAE_LOCK_PRUNE_DAYS` sıfırdan büyükse yerinde kalan eski günlükler bu kadar gün sonra silinir. Boş değer ve `0` burada hiçbir şey silmez, oysa `0` tüm boşta kalan kilitleri siler.
+- Bekleme süreleri emülasyon sonucu için 2400 saniye ve kullanıcının verdiği `FIRMAE_TIMEOUT_*` sınırlarının toplamıdır. Analiz için 3600 saniye ve beş adımın sınırıdır. Sınırlardan biri `0` ise süresiz beklenir.
 - Başarısız boru hattı `docker exec pgrep` ile algılanır (eskiden 2400 sn beklenirdi). `stop_core` önce işlem hattının süreç grubuna SIGTERM gönderir ve kapanmasını en çok 20 saniye bekler. Ardından kayıtlı loop aygıtlarını serbest bırakır ve `docker stop` çalıştırır.
-- `-ed` ve `-er` koşularında `docker exec` başarısız olursa yardımcı 1 ile çıkar. Ctrl-C ile kapatılan `-ed` konsolu (130) normal bitiştir ve 0 döner. Terminal yoksa `-t` kullanılmaz ve `-er` işlem hattını ön planda çalıştırır.
-- Tek firmware koşuları (`-ec`, `-ea`, `-er`, `-ed`) SIGTERM veya SIGHUP aldığında konteynerini kaldırır ve 143 veya 129 ile çıkar. Panel, Docker işlerinde SIGKILL'den önce 60 saniye bekler (diğer işlerde 10). Toplu koşularda bu temizlik yoktur.
+- `-ed` ve terminalsiz `-er` koşuları `run.sh` komutunun kodunu döner. `docker exec` kendisi başarısız olursa yardımcı 1 ile çıkar. Ctrl-C ile kapatılan `-ed` konsolu (130) normal bitiştir ve 0 döner. Terminal yoksa `-t` kullanılmaz ve `-er` işlem hattını ön planda çalıştırır.
+- Ctrl-C, SIGTERM veya SIGHUP alan yardımcı konteynerlerini kaldırır. Kabuk sırasıyla 130, 143 veya 129 görür. Bu hem tek firmware koşuları (`-ec`, `-ea`, `-er`, `-ed`) hem dizin ve `.list` koşuları için geçerlidir. Açık bir `-ed` konsolundaki Ctrl-C bunun dışındadır (önceki madde). Ctrl-C sonrası hata dökümü yerine `[-] interrupted` yazılır. Temizlik sırasında gelen Ctrl-C temizliği yarıda kesmez. Koşu kendiliğinden bitmişse yardımcı temizlikten sonra 130 ile çıkar. `docker run` sürerken gelen sinyaller komut bitince işlenir. `nohup` ile yok sayılan SIGHUP yok sayılmaya devam eder. Dizin ve `.list` koşuları, başlatan süreç SIGTERM'i yok saysa da SIGTERM'i kabul eder. Panel SIGTERM'den sonra SIGKILL için Docker işlerinde 200, imaj derlemesinde 10, diğer işlerde 330 saniye bekler.
 
 ### 12.2 Daraltılmış modda loop yönetimi
 
@@ -652,8 +689,8 @@ Ağsız ve yetenekleri kaldırılmış bir yardımcı konteyner, ayrılmamış b
 ### 12.3 Çıkarım kullanıcısı akışı
 
 1. Ana süreç `FIRMAE_EXTRACT_TMP` dizinini kilitler, çıkarım hesabından kalmış süreçleri durdurur ve `worker-fs` altına boyutu ve inode sayısı sınırlı bir `tmpfs` bağlar. Girdi, geçici dosyalar, çalışan günlüğü ve çıktı bu alanı paylaşır.
-2. Çıkarıcı `setpriv --no-new-privs` ve `unshare --pid --fork --kill-child` içinde ayrıcalıksız kullanıcı olarak çalışır.
-3. Çıktı adlarını root belirler; yayın `os.link` ile yapılır (varolanın üzerine yazılmaz); tar, root sahipliğine normalleştirilir.
+2. Ana süreç firmware'i veritabanına kaydeder, imaj kimliğini alır ve bu kimliğin eski çıktılarını denetler (§7). Ardından çıkarıcı `setpriv --no-new-privs` ve `unshare --ipc --pid --fork --kill-child` içinde ayrıcalıksız kullanıcı olarak çalışır. Çekirdek IPC ad alanını desteklemiyorsa `--ipc` atlanır. Her sürecin belleği `FIRMAE_EXTRACT_MEM_MIB` ile sınırlıdır (varsayılan 2048 MiB, belleği az makinelerde en az 512 MiB olmak üzere belleğin yarısı).
+3. Çıktı adlarını root belirler; yayın `os.link` ile yapılır (varolanın üzerine yazılmaz); tar, root sahipliğine normalleştirilir. Çalışanın arşivindeki aygıt düğümleri atlanır, arşiv bu yüzden reddedilmez. Gereken aygıtları `fixImage.sh` oluşturur.
 4. Ana süreç çalışan hesabına ait süreçleri durdurur ve geçici dosya sistemini ayırır. Çalışanın Landlock kuralları dosya yazma ve kesme işlemlerini çalışma alanı ve `/dev/null` ile sınırlar.
 
 Ana makine kurulumu ve Docker imajı varsayılan `firmae-extract` hesabını oluşturur. Root işlem hattı bu hesabı kullanır. `FIRMAE_EXTRACT_USER` ile çıkarıma ayrılmış başka bir hesap seçilebilir. Ayrıcalıksız çıkarım aygıt düğümlerini, setgid bitlerini ve sembolik bağ zamanlarını etkileyebilir (ölçümler SECURITY.md S9'da). Ana süreç imaj kimliğini veritabanından alır. Çıkarıcı bu kimlikle çevrimdışı çalışır. Seccomp filtresi alt süreçlerin de bağlantı açmasını engeller. Ana süreç yayımlanan dosyanın durumunu ve kernel açıklamasını PostgreSQL'e yazar.
@@ -664,16 +701,18 @@ Ana makine kurulumu ve Docker imajı varsayılan `firmae-extract` hesabını olu
 
 ### 12.5 Analiz sonucu ve yazma yerleri
 
-`analyses/analyses_all.sh` her adımın çıkış kodunu `scratch/<IID>/analysis_log/steps` dosyasına yazar ve `result` değerini bunlardan türetir: `true`, `partial` veya `false`. Docker yardımcısı `partial` için başarısız adımları listeleyen bir uyarı basar. Bu değerler çıkış kodunu değiştirmez. `analyses/routersploit` alt modülü boşsa `rsf` adımı 127 ile kaydedilir.
+`analyses/analyses_all.sh` her adımın çıkış kodunu `scratch/<IID>/analysis_log/steps` dosyasına yazar ve `result` değerini bunlardan türetir: `true`, `partial` veya `false`. Docker yardımcısı `partial` için başarısız adımları listeleyen bir uyarı basar. Bu değerler çıkış kodunu değiştirmez. Adım kodları şunlardır: aracın kendi kodu, 50 (konuğun portu veya konuğun kendisi yanıt vermiyor), 124 (süre sınırı), 126 (tarayıcı hesabı projeye erişemiyor) ve 127 (`analyses/routersploit` alt modülü boş). Her adımın süresi `FIRMAE_TIMEOUT_ANALYSIS_STEP` ile sınırlıdır (varsayılan 14400 saniye, `0` sınırsız). Süre dolunca adıma SIGTERM, 60 saniye sonra SIGKILL gönderilir.
 
 `scripts/run_mode.sh` araçları yalnızca emülasyonun kendisi yanıt verdiğinde başlatır:
 
 1. `firmae/pipeline.py` analizi ayrı bir oturumda başlatır ve imaj kilidini ona devreder. Önceki koşunun `steps` ve `result` dosyaları silinir.
 2. `confine_analysis` (`firmae.config`) bir `OUTPUT` kuralı kurar. Konuğun adresine giden paketler bu imajın TAP aygıtından çıkmıyorsa reddedilir. Adres ana makineye aitse veya başka bir FirmAE emülasyonu ya da analizi tarafından kullanılıyorsa analiz 60 ile reddedilir. Önceki, artık çalışmayan bir koşudan kalan kural kaldırılır. Kaldırılamayan kural iletide belirtilir.
 3. Web denetimi ve araçlar ayrı bir PID ad alanında çalışır. Araçlar başlamadan önce web yanıtı, çalışan QEMU ve TAP üzerinden yol aranır. Emülasyon veya web yanıtı yoksa çıkış kodu 50, web denetimi çalışamazsa veya yol TAP'tan geçmiyorsa 60 olur.
-4. QEMU analiz sırasında kapanırsa araçlar yaklaşık bir saniye içinde durdurulur. `steps` dosyasına `emulation 50` yazılır. Sonuç `partial` veya `false` olur, çıkış kodu eksik bir analizdeki gibi 0 kalır.
+4. QEMU analiz sırasında kapanırsa araçlar yaklaşık bir saniye içinde durdurulur. `steps` dosyasına `emulation 50` yazılır. Sonuç `partial` veya `false` olur, çıkış kodu eksik bir analizdeki gibi 0 kalır. QEMU çalıştığı halde konuk belirli bir süre ne ping'e ne ARP'ye yanıt verirse araçlar yine durdurulur ve `guest 50` yazılır. Bu süre imajın açılış süresinden hesaplanır ve en az 120 saniyedir. Araçlara `FIRMAE_GUEST_LIMIT` ile bildirilir, kullanıcı ayarı değildir.
 5. Bitişte önce araçlar, sonra emülasyon, en son kural kaldırılır. Kuralın reddettiği paket sayısı `scratch/<IID>/isolation` dosyasına `rejected (iptables OUTPUT): N` olarak yazılır.
 
-Analiz başlamadan biten koşularda da `steps` dosyasına `emulation <kod>` yazılır. SIGTERM veya Ctrl-C ile durdurulan analizde `result` dosyası oluşmaz. Fuzzer ve giriş kodu (`analyses/fuzzer`) yönlendirmeleri yalnızca aynı şema, ana makine ve portta izler. Kalan sınırlar SECURITY.md içinde S34-S38 tablosunun altındadır.
+Analiz başlamadan biten koşularda da `steps` dosyasına `emulation <kod>` yazılır. SIGTERM veya Ctrl-C ile durdurulan analizde `result` dosyası oluşmaz. Fuzzer ve giriş kodu (`analyses/fuzzer`) yönlendirmeleri yalnızca aynı şema, ana makine ve portta izler. Bir istek en çok 30 saniye sürer ve yanıtın en çok 1 MiB'ı okunur. Yarıda kesilen bir yanıt yanıtsızlık sayılmaz. Yanıt vermiş bir port art arda beş isteği yanıtsız bırakırsa fuzzer onu bekler. Port, sessizliğinin başlangıcından `FIRMAE_GUEST_LIMIT` eksi 30 saniye sonra bırakılır ve adım 50 ile biter. Değişken yoksa süre 120 saniyedir. Seri günlükte henüz yarım olan bir satırdan bulgu alınmaz. Analiz araçları `http_proxy` gibi proxy değişkenlerini kullanmaz. Kalan sınırlar SECURITY.md içinde S34-S38 tablosunun altındadır.
+
+D-Link HNAP girişi (`analyses/fuzzer/login.py`) önce boş parolayı, sonra `admin` parolasını dener. Hesaplanan anahtar yalnızca başarılı girişten sonra kullanılır, yoksa istekler boş anahtarla imzalanır. Art arda 6 başarısız denemeden veya cihazın kilit yanıtından sonra o adımda yeniden giriş denenmez. Süresi dolan oturumda bir kez yeniden giriş yapılır ve istek bir kez yinelenir. Reddedilen giriş her adımda bir kez bildirilir.
 
 Proje dizini Docker'da salt okunur olduğundan fuzzer imajı `scratch/<IID>/analysis_log/fuzzer_image` altına açar. RouterSploit de `analysis_log/` dizininde çalışır.

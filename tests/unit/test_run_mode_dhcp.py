@@ -74,6 +74,10 @@ def world(repo_root, tmp_path):
     stub(root / "analyses", "analyses_all.sh", rec)
     stub(root, "debug.py", rec)
     (work / "ip").write_text("127.0.0.1\n")
+    # TAP images: 192.0.2.7 is at the other end of this image's TAP
+    tap = subprocess.run(["bash", "-c", "source ./firmae.config; tap_prefix 9"], cwd=root, capture_output=True,
+                         text=True, timeout=60).stdout + "0"
+    stub(bindir, "ip", 'echo "3: %s    inet 192.0.2.6 peer 192.0.2.7/32 scope global %s"' % (tap, tap))
     fake = tmp_path / "fakeqemu.py"
     fake.write_text(FAKE_QEMU)
     env = dict(os.environ, PATH="%s:%s" % (bindir, os.environ["PATH"]))
@@ -95,8 +99,10 @@ def world(repo_root, tmp_path):
     def qemu_run_sh(ports, life):
         """run.sh that becomes this image's (fake) QEMU, listening on `ports`"""
         return ('exec -a qemu-system-mipsel python3 %s -drive if=ide,format=raw,file=%s '
-                '--ports %s --life %s' % (fake, work / "image.raw", ",".join(map(str, ports)), life))
+                '--ports "%s" --life %s' % (fake, work / "image.raw", ",".join(map(str, ports)), life))
     run.work = work
+    run.tap = tap
+    run.bindir = bindir
     run.qemu_run_sh = qemu_run_sh
     return run
 
@@ -146,22 +152,45 @@ def test_dhcp_run_without_mapping_probes_nothing(world):
     assert [c for c in calls if c.startswith(("curl", "ping"))] == []
 
 
-def test_tap_run_is_unchanged(world):
-    """TAP: check_network on the guest IP (curl + ping), as before."""
+def test_tap_run_probes_the_guest_through_its_tap(world):
+    """TAP: check_network on the guest IP (curl + ping)."""
     (world.work / "hostfwd").write_text("tcp 80 10123\n")       # ignored in TAP mode
-    res, calls = world("run", dhcp=False, ip="192.0.2.7")
+    res, calls = world("run", dhcp=False, ip="192.0.2.7", run_sh=world.qemu_run_sh([], 2))
     assert res.returncode == 0, res.stderr
-    assert "run.sh " in calls
+    assert "emulation-ran" in res.stdout
     probes = [c for c in calls if c.startswith(("curl", "ping"))]
-    assert "curl http://192.0.2.7" in probes and "ping -c 1 192.0.2.7" in probes
+    assert "curl http://192.0.2.7" in probes and "ping -c 1 -I %s 192.0.2.7" % world.tap in probes
     assert not any("127.0.0.1" in c for c in probes)
+
+
+def test_tap_run_without_qemu_probes_nothing(world):
+    """Whatever answers on that address then, it is not this firmware."""
+    res, calls = world("run", dhcp=False, ip="192.0.2.7", curl_ok="http://192.0.2.7")
+    assert res.returncode == 0 and calls == ["run.sh "]
 
 
 def test_tap_debug_still_runs_its_tool(world):
     (world.work / "ip").write_text("192.0.2.7\n")               # what check_emulation.sh recorded
+    stub(world.work, "run_debug.sh", world.qemu_run_sh([], 30))
     res, calls = world("debug", dhcp=False, ip="192.0.2.7", curl_ok="http://192.0.2.7", timeout=120)
     assert res.returncode == 0, res.stdout + res.stderr
-    assert "run_debug.sh " in calls and "debug.py 9" in calls
+    assert "192.0.2.7 true true" in res.stdout and "debug.py 9" in calls
+
+
+def test_boot_names_the_loopback_address_of_the_gdb_stub(world):
+    res, calls = world("boot", dhcp=False)
+    assert res.returncode == 0 and calls == ["run_boot.sh "], res.stdout + res.stderr
+    assert "-ex='target remote 127.0.0.1:1234'" in res.stdout
+
+
+def test_debug_does_not_wait_for_a_script_that_nobody_writes(world):
+    """run_debug.sh is a link to run.sh; an interrupted run can leave it alone."""
+    (world.work / "run_debug.sh").unlink()
+    (world.work / "run_debug.sh").symlink_to("./gone.sh")
+    stub(world.bindir, "sleep", "kill -KILL $PPID")             # whoever waits here waits for ever
+    res, calls = world("debug", dhcp=False, ip="192.0.2.7")
+    assert res.returncode == 50 and calls == [], res
+    assert "scratch/9/run_debug.sh" in res.stderr and "scripts/delete.sh 9" in res.stderr
 
 
 def test_tap_debug_without_ping_still_says_network_unreachable(world):

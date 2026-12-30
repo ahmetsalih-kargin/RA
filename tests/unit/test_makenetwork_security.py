@@ -66,7 +66,7 @@ def test_bridge_member_names_are_validated(capsys):
     data = log("br_add_if[PID: 1 (brctl)]: br:br0 dev:eth0`touch /tmp/x`",
                'br_dev_ioctl[PID: 1 (brctl)]: br:br0 dev:eth1"; id; "',
                "br_add_if[PID: 1 (brctl)]: br:br0 dev:eth2")
-    assert mn.findIfacesForBridge(data, "br0") == ["eth2"]
+    assert mn.findIfacesForBridges(data, ["br0"]) == {"br0": ["eth2"]}
     assert "skipped invalid bridge member record" in capsys.readouterr().out
 
 
@@ -76,17 +76,15 @@ def test_regex_metacharacters_in_names_are_literal(brif):
     data = log("br_add_if[PID: 1 (brctl)]: br:%s dev:eth0" % brif,
                "br_add_if[PID: 1 (brctl)]: br:brX0 dev:eth1",
                "register_vlan_dev[PID: 1 (vconfig)]: dev:%s vlan_id:3" % brif)
-    assert mn.findIfacesForBridge(data, brif) == ["eth0"]
-    assert mn.findVlanInfoForDev(data, brif) == [3]
-    if brif == "br.0":
-        assert mn.findIfacesForBridge(data, "br.0") == ["eth0"]
+    assert mn.findIfacesForBridges(data, [brif]) == {brif: ["eth0"]}
+    assert mn.findVlanInfoForDevs(data, [brif]) == {brif: [3]}
 
 
 @pytest.mark.parametrize("vid", ["4095", "99999", "9" * 5000])
 def test_out_of_range_vlan_ids_are_skipped(vid):
     data = log("register_vlan_dev[PID: 1 (vconfig)]: dev:eth0 vlan_id:%s" % vid,
                "register_vlan_dev[PID: 1 (vconfig)]: dev:eth0 vlan_id:4094")
-    assert mn.findVlanInfoForDev(data, "eth0") == [4094]
+    assert mn.findVlanInfoForDevs(data, ["eth0"]) == {"eth0": [4094]}
 
 
 HEX40 = "f" * 40
@@ -529,3 +527,80 @@ def test_main_without_iid_fails_clearly(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["makeNetwork.py", "-o", "-a", "mipsel"])
     with pytest.raises(Exception, match="No image id"):
         mn.main()
+
+
+# --------------------------------------------------------------------------
+# What the guest and the firmware can make long: the log, a bridge, the list
+# of init candidates
+# --------------------------------------------------------------------------
+
+def test_a_large_log_is_read_a_fixed_number_of_times(monkeypatch, firmae_env, capsys):
+    """The log was read again for every record of a bridge member: 168 KB took
+    6 s, twice as much 21 s, and up to 64 MB are accepted."""
+    reads = []
+    real = mn.stripTimestamps
+    monkeypatch.setattr(mn, "stripTimestamps", lambda data: reads.append(1) or real(data))
+
+    def networks(members):
+        data = log(*["br_add_if[PID: 1 (brctl)]: br:br%d dev:eth%d" % (br, i) for br in range(3) for i in range(members)])
+        del reads[:]
+        found = mn.getNetworkList(data, [("br%d" % br, "192.168.%d.1" % br) for br in range(3)], [])
+        return len(found), len(reads)
+    few, many = networks(1), networks(50)
+    assert few[0] == 3 and many[0] == 150
+    assert few[1] == many[1]
+
+
+def test_bridge_members_are_unique_and_capped(firmae_env, capsys):
+    names = ["eth%d" % i for i in range(mn.MAX_BRIDGE_MEMBERS)]
+    data = log(*["br_add_if[PID: 1 (brctl)]: br:br0 dev:%s" % n for n in names for _ in range(3)])
+    assert mn.findIfacesForBridges(data, ["br0"]) == {"br0": names}
+    assert capsys.readouterr().out == ""
+    data += log(*["br_add_if[PID: 1 (brctl)]: br:br0 dev:wlan%d" % i for i in range(500)]
+                + ["br_add_if[PID: 1 (brctl)]: br:br1 dev:eth0"])
+    assert mn.findIfacesForBridges(data, ["br0", "br1"]) == {"br0": names, "br1": ["eth0"]}
+    assert capsys.readouterr().out == ("[!] Warning: more than %d members of bridge br0; ignoring the rest\n"
+                                       % mn.MAX_BRIDGE_MEMBERS)
+    assert len(mn.getNetworkList(data, [("br0", "192.168.0.1")], [])) == mn.MAX_BRIDGE_MEMBERS
+
+
+def _tried(t, monkeypatch, inits):
+    (t / "init").write_text("".join(i + "\n" for i in inits))
+    monkeypatch.setattr(mn, "SCRATCHDIR", str(t.parent))
+    tried = []
+    monkeypatch.setattr(mn, "inferNetwork", lambda iid, arch, end, init: tried.append(init))
+    assert mn.process(1, "mips", "el", False, str(t / "run.sh")) is False
+    return tried
+
+
+def test_the_number_of_init_candidates_is_limited(target, monkeypatch, capsys):
+    """Each one costs an emulation and a check: 5000 files named rcS meant weeks."""
+    t, _ = target
+    last = "/firmadyne/preInit.sh"
+    normal = ["/etc/preinit", "/init"] + ["/d%d/rcS" % i for i in range(mn.MAX_INIT_CANDIDATES - 2)]
+    assert _tried(t, monkeypatch, normal + [last]) == normal + [last]
+    assert "Warning" not in capsys.readouterr().out
+    assert _tried(t, monkeypatch, normal + ["/x%d/rcS" % i for i in range(5000)] + [last]) == normal + [last]
+    out = capsys.readouterr().out
+    assert "5017 init candidates; only the first 16 and '/firmadyne/preInit.sh' are tried" in out
+
+
+def test_guest_addresses_keep_the_order_of_the_networks(target, monkeypatch, firmae_env):
+    """The order came from a set, so ip.0, the address checked first, was another
+    one in every run."""
+    t, _ = target
+    (t / "init").write_text("/etc/rcS\n")
+    monkeypatch.setattr(mn, "SCRATCHDIR", str(t.parent))
+    monkeypatch.setattr(mn.subprocess, "call", lambda *a, **k: 0)        # check_emulation.sh
+    for k in range(6):
+        ips = ["192.168.%d.1" % n for n in (40 + k, 7, 200 - k, 90)]
+        nets = [(ip, "eth%d" % i, None, None, "br%d" % i) for i, ip in enumerate(ips)]
+        monkeypatch.setattr(mn, "inferNetwork", lambda *a: (INIT, nets, None, None, []))
+        mn.process(1, "mips", "el", False, str(t / "run.sh"))
+        assert (t / "ip_num").read_text() == "4"
+        assert [(t / ("ip.%d" % i)).read_text() for i in range(4)] == ips
+    # an address of two networks is one address
+    nets = [(ip, "eth%d" % i, i, None, "br0") for i, ip in enumerate(("192.168.9.1", "192.168.3.1", "192.168.9.1"))]
+    mn.process(1, "mips", "el", False, str(t / "run.sh"))
+    assert (t / "ip_num").read_text() == "2"
+    assert [(t / ("ip.%d" % i)).read_text() for i in range(2)] == ["192.168.9.1", "192.168.3.1"]

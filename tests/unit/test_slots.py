@@ -506,7 +506,7 @@ def test_cli_checks_resource_limits_once_before_any_stage(project, tmp_path, mon
     d = tmp_path / "fw"
     d.mkdir()
     for n in ("a.bin", "b.bin"):
-        (d / n).write_text(n)
+        (d / n).write_text("x")          # one firmware: the stub has one image id
     _as_root(monkeypatch, project)
     cli.main(["-c", "dlink", str(d)])
     assert len(limits_stub.calls) == 1 and limits_stub.calls[0] is os.environ

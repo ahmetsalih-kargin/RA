@@ -49,6 +49,19 @@ esac
 # the same file the old script sourced (./firmae.config, ../firmae.config or
 # ../../firmae.config, relative to the current directory)
 source "${FIRMAE_ROOT}/firmae.config"
+# nothing here uses the database: QEMU, which runs the untrusted guest, must not
+# find the password in its environment
+unset FIRMAE_DB_PASSWORD PGPASSWORD
+
+# scratch/<IID>.replaced-<time>/ holds the files of another firmware that had this
+# ID before (firmae/pipeline.py): its run.sh would start the image in scratch/<IID>
+INVOKED_IN=`readlink -f -- "${INVOKED}"` || INVOKED_IN=""
+INVOKED_IN=${INVOKED_IN%/*}
+if [[ "${INVOKED_IN##*/}" == "${IID}.replaced-"* ]]; then
+    echo "Error: ${INVOKED_IN} was set aside: image ${IID} is another firmware now. To use it again," \
+         "move it back to scratch/${IID} (and images/${INVOKED_IN##*/}.* to images/${IID}.*)" >&2
+    exit 1
+fi
 
 RUN_MODE=`basename "${INVOKED}"`
 WORK_DIR=`get_scratch ${IID}`
@@ -255,7 +268,9 @@ else
 fi
 
 if [[ "${RUN_MODE}" == *boot* ]]; then
-    QEMU_BOOT=(-s -S)
+    # not -s: that listens on every address of the host, and whoever connects
+    # controls the guest and, through gdb's "monitor", QEMU
+    QEMU_BOOT=(-gdb tcp:127.0.0.1:1234 -S)
 else
     QEMU_BOOT=()
 fi
@@ -312,7 +327,7 @@ TAPDEV=()
 HOSTNETDEV=()
 
 start_net () {
-    local j
+    local j KEEP_ROUTE
     for (( j=0; j<${#NET_HOSTIP[@]}; j++ )); do
         TAPDEV[j]=${TAP_PREFIX}${j}
         HOSTNETDEV[j]=${TAPDEV[j]}
@@ -334,17 +349,21 @@ start_net () {
 
         echo "Bringing up TAP device..."
         sudo ip link set "${HOSTNETDEV[j]}" up
-        sudo ip addr add "${NET_HOSTIP[j]}/24" dev "${HOSTNETDEV[j]}"
-
-        if [ "${GEN_FIRMAE_NET}" != true ]; then
-            echo "Adding route to ${NET_GUESTIP[j]}..."
-            sudo ip route add "${NET_GUESTIP[j]}" via "${NET_GUESTIP[j]}" dev "${HOSTNETDEV[j]}"
-        fi
+        # with FIRMAE_NET=false the guest gets the route in any case, as before
+        KEEP_ROUTE=keep
+        [ "${GEN_FIRMAE_NET}" = true ] || KEEP_ROUTE=""
+        add_guest_address "${IID}" "${HOSTNETDEV[j]}" "${NET_HOSTIP[j]}" "${NET_GUESTIP[j]}" "${KEEP_ROUTE}"
     done
 }
 
 QEMU_PID=""
 IMAGE_ATTACHED=false
+LOOP_FILE=""
+# the file behind the loop device of DEVICE (/dev/loopNp1), as the kernel names it
+loop_file () {
+    local LOOP=${DEVICE##*/}
+    cat "${SYS_BLOCK}/${LOOP%p1}/loop/backing_file" 2>/dev/null || true
+}
 ISOLATED=false
 NET_STARTED=false
 stop_net () {
@@ -372,7 +391,9 @@ cleanup () {
     if mountpoint -q "${WORK_DIR}/image"; then
         umount "${WORK_DIR}/image"
     fi
-    if ${IMAGE_ATTACHED}; then
+    # The signal can have come during del_partition below, after its detach: then
+    # the loop device is free, or already another run's.
+    if ${IMAGE_ATTACHED} && { [ -z "${LOOP_FILE}" ] || [ "`loop_file`" = "${LOOP_FILE}" ]; }; then
         del_partition "${DEVICE:0:$((${#DEVICE}-2))}"
     fi
     if ${NET_STARTED}; then
@@ -392,6 +413,7 @@ trap 'exit 129' HUP
 
 DEVICE=`add_partition "${WORK_DIR}/image.raw"`
 IMAGE_ATTACHED=true
+LOOP_FILE=`loop_file`
 mount_partition "${DEVICE}" "${WORK_DIR}/image" > /dev/null
 
 # The guest wrote this file system during earlier runs and the writes below run

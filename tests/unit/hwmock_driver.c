@@ -201,6 +201,13 @@ static void s_i2c(const char *p)
     R("smb_write", ioctl(fd, I2C_SMBUS, &a)); printf("smb_write.v=0x%x\n", data.byte);
     a.size = I2C_SMBUS_QUICK; a.data = NULL;
     R("smb_quick", ioctl(fd, I2C_SMBUS, &a));
+    /* i2c_smbus_write_byte(): the value is the command, there is no data */
+    a.size = I2C_SMBUS_BYTE;
+    R("smb_write_byte", ioctl(fd, I2C_SMBUS, &a));
+    a.data = (void *)1;
+    R("smb_write_byte_badptr", ioctl(fd, I2C_SMBUS, &a));
+    a.size = I2C_SMBUS_BYTE_DATA; a.data = NULL;
+    R("smb_write_nulldata", ioctl(fd, I2C_SMBUS, &a));
     a.read_write = I2C_SMBUS_READ; a.size = I2C_SMBUS_BYTE;
     R("smb_nulldata", ioctl(fd, I2C_SMBUS, &a));
     a.data = &data; a.size = 9;

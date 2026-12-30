@@ -26,25 +26,35 @@ int nvram_get_nvramspace(void) {
 }
 
 int foreach_nvram_from(const char *file, void (*fp)(const char *, const char *, void *), void *data) {
-    char *key, *val, *tmp;
-    FILE *f;
-
     if (!fp) {
         PRINT_MSG("%s\n", "NULL function pointer!");
         return E_FAILURE;
     }
 
-    if ((f = fopen(file, "r")) == NULL) {
+    if (each_line_from(file, fp, data) != E_SUCCESS) {
         PRINT_MSG("Unable to open file: %s!\n", file);
         return E_FAILURE;
     }
 
-    while (fgets(temp, BUFFER_SIZE, f) == temp) {
-        if (!(val = strchr(temp, '='))) {
+    return E_SUCCESS;
+}
+
+/* Prints nothing, since load_defaults() calls it with the lock held. */
+static int each_line_from(const char *file, void (*fp)(const char *, const char *, void *), void *data) {
+    char line[BUFFER_SIZE];
+    char *key, *val, *tmp;
+    FILE *f;
+
+    if ((f = fopen(file, "r")) == NULL) {
+        return E_FAILURE;
+    }
+
+    while (fgets(line, BUFFER_SIZE, f) == line) {
+        if (!(val = strchr(line, '='))) {
             continue;
         }
 
-        key = temp;
+        key = line;
         *val = '\0';
         val += 1;
 
@@ -65,43 +75,47 @@ int foreach_nvram_from(const char *file, void (*fp)(const char *, const char *, 
 }
 
 char *nvram_nget(const char *fmt, ...) {
+    char key[BUFFER_SIZE];
     va_list va;
 
     va_start(va, fmt);
-    vsnprintf(temp, BUFFER_SIZE, fmt, va);
+    vsnprintf(key, BUFFER_SIZE, fmt, va);
     va_end(va);
 
-    return nvram_get(temp);
+    return nvram_get(key);
 }
 
 int nvram_nset(const char *val, const char *fmt, ...) {
+    char key[BUFFER_SIZE];
     va_list va;
 
     va_start(va, fmt);
-    vsnprintf(temp, BUFFER_SIZE, fmt, va);
+    vsnprintf(key, BUFFER_SIZE, fmt, va);
     va_end(va);
 
-    return nvram_set(temp, val);
+    return nvram_set(key, val);
 }
 
 int nvram_nset_int(const int val, const char *fmt, ...) {
+    char key[BUFFER_SIZE];
     va_list va;
 
     va_start(va, fmt);
-    vsnprintf(temp, BUFFER_SIZE, fmt, va);
+    vsnprintf(key, BUFFER_SIZE, fmt, va);
     va_end(va);
 
-    return nvram_set_int(temp, val);
+    return nvram_set_int(key, val);
 }
 
 int nvram_nmatch(const char *val, const char *fmt, ...) {
+    char key[BUFFER_SIZE];
     va_list va;
 
     va_start(va, fmt);
-    vsnprintf(temp, BUFFER_SIZE, fmt, va);
+    vsnprintf(key, BUFFER_SIZE, fmt, va);
     va_end(va);
 
-    return nvram_match(temp, val);
+    return nvram_match(key, val);
 }
 
 int get_default_mac() __attribute__ ((alias ("true")));
@@ -133,31 +147,40 @@ int apmib_reinit() __attribute__ ((alias ("true")));
 int apmib_update(const int key) __attribute__((alias ("true")));
 
 int apmib_get(const int key, void *buf) {
-    int res;
+    char name[16];
+    int val;
 
-    snprintf(temp, BUFFER_SIZE, "%d", key);
-    if ((res = nvram_get_int(temp))) {
-        (*(int32_t *) buf) = res;
+    snprintf(name, sizeof(name), "%d", key);
+    PRINT_MSG("%s\n", name);
+    if (!read_int(name, &val)) {
+        PRINT_MSG("Unable to read key: %s!\n", name);
+        return E_FAILURE;
     }
 
-    return res;
+    PRINT_MSG("= %d\n", val);
+    (*(int32_t *) buf) = val;
+    /* a stored zero is a success, too */
+    return val ? val : E_SUCCESS;
 }
 
 int apmib_set(const int key, void *buf) {
-    snprintf(temp, BUFFER_SIZE, "%d", key);
-    return nvram_set_int(temp, ((int32_t *) buf)[0]);
+    char name[16];
+
+    snprintf(name, sizeof(name), "%d", key);
+    return nvram_set_int(name, ((int32_t *) buf)[0]);
 }
 
 /* Netgear ACOS */
 
 int WAN_ith_CONFIG_GET(char *buf, const char *fmt, ...) {
+    char key[BUFFER_SIZE];
     va_list va;
 
     va_start(va, fmt);
-    vsnprintf(temp, BUFFER_SIZE, fmt, va);
+    vsnprintf(key, BUFFER_SIZE, fmt, va);
     va_end(va);
 
-    return nvram_get_buf(temp, buf, USER_BUFFER_SIZE);
+    return nvram_get_buf(key, buf, USER_BUFFER_SIZE);
 }
 
 int WAN_ith_CONFIG_SET_AS_STR(const char *val, const char *fmt, ...) __attribute__ ((alias ("nvram_nset")));
@@ -259,13 +282,14 @@ int envram_set(const char *key, const char *val) {
 int envram_set_func(const char *key, const char *val) __attribute__ ((alias ("envram_set")));
 
 int envram_setf(const char* key, const char* fmt, ...) {
+    char val[BUFFER_SIZE];
     va_list va;
 
     va_start(va, fmt);
-    vsnprintf(temp, BUFFER_SIZE, fmt, va);
+    vsnprintf(val, BUFFER_SIZE, fmt, va);
     va_end(va);
 
-    return !nvram_set(key, temp);
+    return !nvram_set(key, val);
 }
 int nvram_setf(const char* key, const char* fmt, ...) __attribute__ ((alias ("envram_setf")));
 

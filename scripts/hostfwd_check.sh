@@ -1,8 +1,9 @@
 #!/bin/bash
 # Web check of a user-network (DHCP mode) emulation, used by
 # scripts/run_mode.sh. Source it after firmae.config (needs qemu_pids,
-# CHECK_TIMEOUT). firmae/hostfwd.py is its Python twin, used by check_emulation
-# (via firmae/check.py); equivalence is pinned by tests/unit/test_check_py.py.
+# CHECK_TIMEOUT, CURL_PROBE, CURL_HTTPS). firmae/hostfwd.py is its Python twin,
+# used by check_emulation (via firmae/check.py); equivalence is pinned by
+# tests/unit/test_check_py.py.
 #
 # QEMU forwards the guest's ports to loopback ports that makeNetwork.py chose
 # and recorded in scratch/<IID>/hostfwd, one "<tcp|udp> <guest port> <host
@@ -146,9 +147,9 @@ check_hostfwd () {
         fi
         PORT=""
         if [ "${STATE}" = running ]; then
-            if [ -n "${HTTP}" ] && curl --noproxy '*' --max-time 2 --output /dev/null --silent "http://127.0.0.1:${HTTP}"; then
+            if [ -n "${HTTP}" ] && "${CURL_PROBE[@]}" "http://127.0.0.1:${HTTP}"; then
                 PORT=${HTTP}
-            elif [ -n "${HTTPS}" ] && curl --noproxy '*' --max-time 2 --output /dev/null --silent "https://127.0.0.1:${HTTPS}"; then
+            elif [ -n "${HTTPS}" ] && "${CURL_PROBE[@]}" "${CURL_HTTPS[@]}" "https://127.0.0.1:${HTTPS}"; then
                 PORT=${HTTPS}
             fi
         fi

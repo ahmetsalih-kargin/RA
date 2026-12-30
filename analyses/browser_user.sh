@@ -12,6 +12,9 @@ BROWSER_DIR=""
 BROWSER_LOCK_FD=""
 BROWSER_UID=""
 BROWSER_GID=""
+# Put in front of the browser user's command, e.g. (timeout 60). It runs as the
+# caller: processes of the browser user cannot stop it.
+BROWSER_LIMIT=()
 
 # browser_userns_warning [restrict_sysctl_file] [clone_sysctl_file]
 # Chrome's sandbox needs unprivileged user namespaces (its setuid fallback does
@@ -121,7 +124,7 @@ browser_prepare() {
 # root's tty through /dev/tty nor push input into it with TIOCSTI) and with
 # stdin from /dev/null. stdout/stderr are the caller's (the log file).
 browser_as() {
-    "$BROWSER_SETSID" --wait \
+    "${BROWSER_LIMIT[@]}" "$BROWSER_SETSID" --wait \
     "$BROWSER_SETPRIV" --reuid="$BROWSER_UID" --regid="$BROWSER_GID" --init-groups --no-new-privs -- \
         env -i PATH="${PATH}" LANG="${LANG:-C.UTF-8}" HOME="$BROWSER_DIR" TMPDIR="$BROWSER_DIR/tmp" \
         USER="$FIRMAE_BROWSER_USER" LOGNAME="$FIRMAE_BROWSER_USER" \

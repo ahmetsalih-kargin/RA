@@ -7,11 +7,15 @@ import time
 import os
 import signal
 import contextlib
+import itertools
 import json
 import re
+import secrets
+import stat
 import scripts.util as util
-from firmae import MANAGED_CONTAINER_LABEL
+from firmae import FIND_PIPELINE, MANAGED_CONTAINER_LABEL, wind_down
 from firmae.dbhost import is_db_host
+from firmae.errors import ExitCode
 from scripts.procgroup import raise_on_sigterm
 import multiprocessing as mp
 import logging, coloredlogs
@@ -248,14 +252,129 @@ def refuse_host_only_limits(environ=None):
                                "instead" % ", ".join(set_))
 
 
+# FIRMAE_TIMEOUT_<name> of the pipeline's stages before the emulation result, and of
+# analyses/analyses_all.sh, which applies one limit to each of its five steps:
+# ANALYSIS_STEP_LIMIT (its STEP_LIMIT; keep the two in step) when it is not set
+EMULATION_LIMITS = ("TAR2DB", "IMAGE", "NETWORK", "HWPROFILE")
+ANALYSIS_LIMITS = ("ANALYSIS_STEP",) * 5
+ANALYSIS_STEP_LIMIT = 14400
+MAX_STAGE_TIMEOUT = 7 * 24 * 3600
+
+
+def wait_limit(default, names, environ=None, unset=0):
+    """How long we wait for a result: `default` seconds plus the limits the user set
+    with FIRMAE_TIMEOUT_* (else we would give up before the stage does), None
+    (no limit) when one of them is 0. Read like stage_timeout() in
+    firmae/pipeline.py: anything but a whole number is "not set", for which
+    `unset` seconds are added."""
+    environ = os.environ if environ is None else environ
+    total = default
+    for name in names:
+        value = environ.get("FIRMAE_TIMEOUT_" + name, "").strip()
+        digits = value.lstrip("0")
+        if not (value.isascii() and value.isdigit()) or len(digits) > 12:
+            total += unset
+            continue
+        if not digits:
+            return None
+        total += min(int(digits), MAX_STAGE_TIMEOUT)
+    return total
+
+
+def container_name(idx, firmware):
+    """A name docker accepts ([a-zA-Z0-9][a-zA-Z0-9_.-]*) that still shows the
+    firmware's. The random end keeps runs of equally named files apart, also
+    those of other docker-helper.py processes."""
+    readable = re.sub(r"[^A-Za-z0-9.-]+", "_", firmware)[:60]
+    return "docker%d_%s_%s" % (idx, readable, secrets.token_hex(4))
+
+
+# what RUN_DETACHED writes for such a container
+RUN_FILE = re.compile(r"(docker[0-9]+_[A-Za-z0-9_.-]{0,60}_[0-9a-f]{8})\.(?:log|status)")
+
+
+def is_utf8(name):
+    try:
+        os.fsencode(name).decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def bind_mount(source, target, mode):
+    """`docker run` arguments that mount the directory `source`. -v ends the path at
+    its first ":"; a path that has one needs --mount, whose value is a CSV line."""
+    if not is_utf8(source):
+        raise DockerSetupError("the docker client cannot pass on a directory name that is not "
+                               "valid UTF-8; rename it: %r" % source)
+    if ":" not in source:
+        return ["-v", "%s:%s:%s" % (source, target, mode)]
+    fields = ["type=bind", "source=" + source, "target=" + target]
+    if mode == "ro":
+        fields.append("readonly")
+    return ["--mount", ",".join('"%s"' % f.replace('"', '""') for f in fields)]
+
+
+# scratch/ is shared with the container. If its root is hostile, a file there can be
+# a link to one of ours, a FIFO that blocks us or a device: nothing below follows a
+# link inside scratch/ or opens anything but a regular file.
+
+def open_dir(path, *parts):
+    """fd of the directory path/parts...; a link in `parts` is an error (OSError)."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    for part in parts:
+        try:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = child
+    return fd
+
+
+def read_regular(path, *parts, limit, tail=False, since=None):
+    """The first (with `tail` the last) `limit` bytes of the regular file path/parts...;
+    None for anything else, on an error, and when it is older than `since`."""
+    try:
+        directory = open_dir(path, *parts[:-1])
+        try:
+            # O_PATH does not open the file itself: a device or FIFO is not touched
+            found = os.open(parts[-1], os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+        finally:
+            os.close(directory)
+        try:
+            info = os.fstat(found)
+            if not stat.S_ISREG(info.st_mode) or (since is not None and info.st_mtime < since):
+                return None
+            with open("/proc/self/fd/%d" % found, "rb") as f:
+                if tail and info.st_size > limit:
+                    f.seek(info.st_size - limit)
+                return f.read(limit)
+        finally:
+            os.close(found)
+    except OSError:
+        return None
+
+
+def write_new(directory, name, data):
+    """Write `data` to a new file `name`; what had that name (a link?) is removed first."""
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(name, dir_fd=directory)
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 0o644, dir_fd=directory)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
 @contextlib.contextmanager
 def defer_sigterm(*also):
     """SIGTERM/SIGHUP (and `also`) stay pending until the block has ended: they must
     not cut off the creation of a container or its cleanup. The docker commands in such
     a block need start_new_session=True: the GUI's Stop signals our whole
     process group, and the docker client accepts SIGTERM again by itself."""
-    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP, *also})
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
+        # a handler can still run in this call, and its exception come out of it
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP, *also})
         yield
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, old)
@@ -264,6 +383,8 @@ def defer_sigterm(*also):
 class docker_helper:
     def __init__(self, firmae_root, remove_image=False):
         self.firmae_root = firmae_root
+        self.scratch = os.path.join(firmae_root, "scratch")
+        self.started = set()           # names of the containers this process created
         self.count = 0
         self.last_core = None
         self.__sync_status()
@@ -280,40 +401,46 @@ class docker_helper:
     # never pasted into a command string (SECURITY.md S6).
     RUN_IN_CONTAINER = 'cd /work/FirmAE && ./run.sh "$1" "$2" "/work/firmwares/$3"'
 
+    # The docker client replaces bytes that are not UTF-8: such a file name travels
+    # in octal, and this puts it back into $3 first.
+    DECODE_NAME = 'printf -v name %b "$3" && set -- "$1" "$2" "$name" "${@:4}" && '
+
+    # In the background, with $4 = the container's name: output in scratch/$4.log and
+    # run.sh's exit status in scratch/$4.status, where we find it also when the
+    # container is gone. The trap keeps this shell alive until run.sh has ended when
+    # their process group gets a signal (STOP_PIPELINE in firmae/__init__.py).
+    RUN_DETACHED = ('trap : HUP INT TERM; { %s; } > "/work/FirmAE/scratch/$4.log" 2>&1; '
+                    'echo $? > "/work/FirmAE/scratch/$4.status"')
+
     # settings handed to the container when set on the host: the database
     # password, the database port (FIRMAE_DB_PORT; unset = PostgreSQL's 5432),
-    # its address for the container (check_db_host) and the extraction quota
-    # (FIRMAE_EXTRACT_TMP_MIB). The host side (get_iid below) reads password and
-    # port through scripts/util.py, and always connects to 127.0.0.1.
+    # its address for the container (check_db_host), the disk and memory quota of the
+    # extraction, the hardware profile switch, the pruning of firmware locks
+    # (scratch/.locks is shared) and the stage limits. The host side (get_iid below)
+    # reads password and port through scripts/util.py, and always connects to 127.0.0.1.
+    # Not here: FIRMAE_HWMOCK* (hwmock_env_args), the limits this script applies or
+    # refuses itself, and names of accounts and directories of the host
+    # (FIRMAE_EXTRACT_USER, FIRMAE_EXTRACT_TMP, FIRMAE_BROWSER_*).
     PASSED_ENV = ("FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT", "FIRMAE_DOCKER_DB_HOST",
-                  "FIRMAE_EXTRACT_TMP_MIB")
+                  "FIRMAE_EXTRACT_TMP_MIB", "FIRMAE_EXTRACT_MEM_MIB",
+                  "FIRMAE_HWPROFILE", "FIRMAE_LOCK_PRUNE_DAYS",
+                  "FIRMAE_TIMEOUT_TAR2DB", "FIRMAE_TIMEOUT_IMAGE", "FIRMAE_TIMEOUT_NETWORK",
+                  "FIRMAE_TIMEOUT_HWPROFILE", "FIRMAE_TIMEOUT_ANALYSIS_STEP")
 
     def get_container_list(self, with_pause=False):
-        lines = sp.check_output(["docker", "ps"]).decode().split('\n')[1:-1]
-        ret = []
-        for line in lines:
-            if not with_pause and line.find("Paused") != -1:
-                continue
-            ret.append(line.split(" ")[-1])
+        """Names of the running FirmAE containers, oldest first. Never others:
+        `-c` and `-s` run the user's command in every one of them."""
+        argv = ["docker", "ps", "--filter", "label=" + MANAGED_CONTAINER_LABEL]
+        if not with_pause:
+            argv += ["--filter", "status=running"]
+        return sp.check_output(argv + ["--format", "{{.Names}}"]).decode().split()[::-1]
 
-        return ret[::-1]
-
-    # Before the container is stopped: let the pipeline clean up after itself
-    # (SIGTERM: it unmounts, detaches its loop devices, removes its TAPs), then
-    # detach whatever loop device it attached and still holds. Loop devices are
-    # the kernel's, not the container's: `docker stop` alone leaves an attached
-    # one behind on the Docker host (measured).
-    # SIGTERM goes to the pipeline's process group (its `docker exec` session), as
-    # the GUI's Stop does on the host: run_mode.sh runs its tool in the foreground
-    # and bash holds its trap back until that ends, so with a signal to python alone
-    # the pipeline outlived STOP_GRACE_SECONDS and was killed uncleaned (measured).
-    # "[p]ython3": the pattern does not match this script's own command line.
-    STOP_PIPELINE = (
-        'for p in $(pgrep -f "[p]ython3 -m firmae"); do ps -o pgid= -p "$p"; done | sort -u | '
-        '{ rc=1; while read -r g; do [ "$g" -gt 1 ] && kill -TERM -- "-$g" && rc=0; done; exit $rc; }')
     STOP_GRACE_SECONDS = 20
-    RELEASE_LOOPS = 'cd /work/FirmAE && source ./firmae.config && release_container_loops'
+    # `docker stop` kills the container after 10 s. Signals do not end our cleanup
+    # (raise_on_sigterm), so it must not wait for ever for a Docker that hangs
+    STOP_TIMEOUT = 60
 
+    # stops the pipeline and releases its loop device first: wind_down in firmae/__init__.py
     def stop_core(self, container_name):
         def in_container(argv, timeout):
             try:
@@ -322,13 +449,9 @@ class docker_helper:
             except (OSError, sp.SubprocessError) as e:
                 logging.debug("[*] %s: %s: %s", container_name, argv[0], e)
                 return None
-        if in_container(["bash", "-c", self.STOP_PIPELINE], 30) == 0:
-            for _ in range(self.STOP_GRACE_SECONDS):
-                if not self.pipeline_running(container_name):
-                    break
-                time.sleep(1)
-        in_container(["bash", "-c", self.RELEASE_LOOPS], 60)
-        return sp.check_output(["docker", "stop", container_name], start_new_session=True)
+        wind_down(in_container, self.STOP_GRACE_SECONDS)
+        return sp.check_output(["docker", "stop", container_name], start_new_session=True,
+                               timeout=self.STOP_TIMEOUT)
 
     def run_core(self, idx, mode, brand, firmware_path, docker_name):
         return self._run_core(idx, mode, brand, firmware_path, docker_name)[0]
@@ -352,14 +475,14 @@ class docker_helper:
             raise DockerSetupError("FIRMAE_DOCKER_PRIVILEGED=1 is no longer supported")
         security = apparmor_flags(self.daemon_apparmor, os.environ.get("FIRMAE_DOCKER_APPARMOR"))
         limits = docker_limit_args(os.environ)
-        mounts = ["-v", self.firmae_root + ":/work/FirmAE:ro",
-                  "-v", firmware_root + ":/work/firmwares:ro"]
+        mounts = (bind_mount(self.firmae_root, CONTAINER_ROOT, "ro")
+                  + bind_mount(firmware_root, "/work/firmwares", "ro"))
         for name in ("scratch", "images"):
             path = os.path.join(self.firmae_root, name)
             if os.path.islink(path):
                 raise DockerSetupError("Refusing symlinked output directory: %s" % path)
             os.makedirs(path, exist_ok=True)
-            mounts += ["-v", path + ":/work/FirmAE/" + name + ":rw"]
+            mounts += bind_mount(path, CONTAINER_ROOT + "/" + name, "rw")
         minor = available_loop()
         device = ["--label", LOOP_LABEL + "=" + minor, "--env", "FIRMAE_LOOP_MINOR=" + minor,
                   "--device-cgroup-rule", "b 7:" + minor + " rmw"]
@@ -378,18 +501,28 @@ class docker_helper:
             # the client in its own session, but check_output would kill it
             with defer_sigterm(signal.SIGINT):
                 sp.check_output(argv, start_new_session=True)
+                self.started.add(docker_name)
         finally:
             os.close(lock)
 
     # How long to wait for the extractor to register the image in the database
     IID_WAIT_SECONDS = 300
 
+    # Exit codes of a run that did not work on the image: what scratch/<IID>/ holds
+    # is an earlier run's, or belongs to one that is still running (BUSY).
+    NOT_RUN = (ExitCode.USAGE, ExitCode.PRIVILEGE, ExitCode.DATABASE, ExitCode.BUSY)
+
     def _run_core(self, idx, mode, brand, firmware_path, docker_name):
-        """Returns (docker_name, ok). ok is False when the pipeline itself
-        failed (container, database, extraction); a firmware that simply does
-        not emulate is a normal result and still ok."""
+        """Returns (docker_name, exit code): the code run.sh ended with in the
+        container (firmae/errors.py), also when the firmware does not emulate;
+        INTERNAL when that cannot be determined, TIMEOUT when we gave up waiting.
+        Anything but 0 is logged with its reason."""
         firmware_root = os.path.dirname(firmware_path)
         firmware = os.path.basename(firmware_path)
+        script, name_arg = self.RUN_IN_CONTAINER, firmware
+        if not is_utf8(firmware):
+            script = self.DECODE_NAME + script
+            name_arg = "".join("\\0%03o" % b for b in os.fsencode(firmware))
         check_db_host()                                   # DockerSetupError: no container yet
         # passed by name only (`-e NAME`): the value never shows up in `ps`
         env_args = []
@@ -402,7 +535,6 @@ class docker_helper:
         time.sleep(5)
 
         t0 = time.time()
-        iid = -1
         # `docker exec -t` refuses to start when stdin is not a terminal
         tty = sys.stdin is not None and sys.stdin.isatty()
         if mode == "-d" or (mode == "-r" and not tty):
@@ -410,86 +542,70 @@ class docker_helper:
             # without a terminal (GUI) has no use for the shell below: it would end
             # at once, and the container with it.
             rc = sp.call(["docker", "exec", "-it" if tty else "-i", docker_name, "bash", "-c",
-                          self.RUN_IN_CONTAINER, "_", mode, brand, firmware])
+                          script, "_", mode, brand, name_arg])
             if mode == "-d" and rc == 130:      # ExitCode.SIGINT: Ctrl-C ends the console
-                return docker_name, True
-            if rc != 0:
-                logging.error("[-] %s: run.sh %s exited with status %s", docker_name, mode, rc)
-            return docker_name, rc == 0
-        else:
-            # background inside the container; output goes to scratch/<fw>.log. The log
-            # of an earlier failed run must not be read as this run's (database_failed).
-            # Run mode never reads it, and scratch/ may belong to root
-            firmware_log = os.path.join(self.firmae_root, "scratch", firmware + ".log")
-            if mode != "-r":
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(firmware_log)
-            sp.check_output(["docker", "exec", "-d", docker_name, "bash", "-c",
-                             self.RUN_IN_CONTAINER + ' > "/work/FirmAE/scratch/$3.log" 2>&1',
-                             "_", mode, brand, firmware])
+                return docker_name, 0
+            return docker_name, self.report(docker_name, None, rc)
+
+        # in the background; the log has a name of its own, because another run of an
+        # equally named file can be active and an earlier one's must not be read
+        log = (docker_name + ".log",)
+        logging.info("[*] %s log: scratch/%s", docker_name, log[0])
+        sp.check_output(["docker", "exec", "-d", docker_name, "bash", "-c",
+                         self.RUN_DETACHED % script, "_", mode, brand, name_arg, docker_name])
 
         if mode == "-r":
             # the status of the user's last command is not a failure of ours
             rc = sp.call(["docker", "exec", "-it", docker_name, "bash", "-c", "bash; exit 0"])
+            status = self.read_status(docker_name)
+            if status is not None:                 # it ended before the shell did
+                return docker_name, self.report(docker_name, log, status)
             if rc != 0:
                 logging.error("[-] %s: the shell ended with status %s", docker_name, rc)
-            return docker_name, rc == 0
+            return docker_name, int(ExitCode.INTERNAL) if rc else 0
 
         time.sleep(10)
         # the extractor registers the image in the database; wait for it
-        iid = ""
-        for _ in range(self.IID_WAIT_SECONDS):
-            time.sleep(1)
-            # first: an earlier run may have registered the image already
-            if self.database_failed(docker_name, firmware_log):
-                return docker_name, False
+        failure = None
+
+        def registered():
+            nonlocal failure
             try:
                 iid = util.get_iid(firmware_path, "127.0.0.1")
+                failure = None
+                return iid or None
             except Exception as e:
-                logging.debug("[*] %s get_iid: %s", docker_name, e)
-                iid = ""
-            if iid:
-                break
-
-        if not iid:
-            logging.error("[-] %s getting iid failed.", docker_name)
-            return docker_name, False
+                failure = " ".join(str(e).split()) or type(e).__name__
+                logging.debug("[*] %s get_iid: %s", docker_name, failure)
+        iid = self.wait_for(docker_name, self.IID_WAIT_SECONDS, registered)
+        if iid is None:
+            if failure:
+                logging.error("[-] %s: cannot ask the database on 127.0.0.1 for the image id: %s",
+                              docker_name, util.printable(failure))
+            ended = self.pipeline_status(docker_name, "the image id in the database")
+            if failure and ended[0] == ExitCode.TIMEOUT and ended[1]:
+                ended = None, ended[1]             # it may work, only we cannot follow it
+            return docker_name, self.report(docker_name, log, *ended)
 
         # check success of extractor
-        tgz_path = os.path.join(self.firmae_root, "images", str(iid) + ".tar.gz")
-        for i in range(300):
-            time.sleep(1)
-            if os.path.exists(tgz_path):
-                break
-            if self.database_failed(docker_name, firmware_log):
-                return docker_name, False
-        else:
-            logging.error("[-] %s extraction failed.", docker_name)
-            return docker_name, False
+        tarball = "images/%s.tar.gz" % iid
+        tgz_path = os.path.join(self.firmae_root, tarball)
+        if not self.wait_for(docker_name, 300, lambda: os.path.exists(tgz_path) or None):
+            return docker_name, self.report(docker_name, log, *self.pipeline_status(docker_name, tarball))
 
         # check
         emulation_result = self.check_result(firmware, docker_name, brand, iid, True, since=t0)
-        # an address that does not answer is reported only after libpq's timeout
-        if not emulation_result and self.database_failed(docker_name, firmware_log):
-            return docker_name, False
         time_elapsed = time.time() - t0
+        if emulation_result is None:
+            ended = self.pipeline_status(docker_name, "scratch/%s/result" % iid)
+        elif not emulation_result or mode != "-a":
+            ended = self.pipeline_status(docker_name)
+        else:                                      # the analysis follows, or it was another run's result
+            ended = self.read_status(docker_name), None
+        if ended[0] in self.NOT_RUN:
+            return docker_name, self.report(docker_name, log, *ended)
 
-        work_dir = os.path.join(self.firmae_root, "scratch", str(iid))
-        if os.path.exists(work_dir):
-            with open(os.path.join(work_dir, 'time_elapsed'), 'w') as f:
-                f.write("%0.4f\n" % (time_elapsed))
-
-            os.rename(os.path.join(self.firmae_root, 'scratch',
-                                   "{0}.log".format(firmware)),
-                      os.path.join(work_dir, "{0}.log".format(firmware)))
-
-            with open(os.path.join(work_dir, 'fullname'), 'w') as f:
-                f.write("%s\n" % (firmware_path))
-
-            if self.remove_image:
-                image_name = os.path.join(work_dir, 'image.raw')
-                if os.path.exists(image_name):
-                    os.remove(image_name)
+        log = self.file_run(iid, docker_name, firmware_path, time_elapsed)
 
         if emulation_result:
             logging.info("[+] %s (%d) emulation finished. (%0.4fs)", docker_name, iid, time_elapsed)
@@ -499,6 +615,8 @@ class docker_helper:
                 t1 = time.time()
                 analyses_result = self.check_result(firmware, docker_name, brand, iid, False, since=t0)
                 time_elapsed = time.time() - t1
+                ended = self.pipeline_status(docker_name, None if analyses_result is not None else
+                                             "scratch/%s/analysis_log/result" % iid)
 
                 if analyses_result == "partial":
                     logging.warning("[!] %s (%d) analysis incomplete, failed steps: %s. (%0.4fs)",
@@ -511,27 +629,119 @@ class docker_helper:
         else:
             logging.error("[-] %s (%d) emulation failed. (%0.4fs)", docker_name, iid, time_elapsed)
 
-        return docker_name, True
+        return docker_name, self.report(docker_name, log, *ended)
 
-    # Characters read of one log line. The database message has at most about 1500:
+    def file_run(self, iid, docker_name, firmware_path, time_elapsed):
+        """Put time_elapsed, fullname and the log into scratch/<IID>/. Returns where the
+        log is now, below scratch/. The container can write there as well: a
+        surprise is reported, but does not cost the run its result or analysis."""
+        log = (docker_name + ".log",)
+        name = os.path.basename(firmware_path) + ".log"
+        if len(os.fsencode(name)) > 255:           # NAME_MAX
+            name = log[0]
+        try:
+            work = open_dir(self.scratch, str(iid))
+        except FileNotFoundError:
+            return log
+        except OSError as e:
+            logging.warning("[!] %s: scratch/%s: %s", docker_name, iid, e)
+            return log
+        try:
+            write_new(work, "time_elapsed", b"%0.4f\n" % time_elapsed)
+            write_new(work, "fullname", os.fsencode(firmware_path) + b"\n")
+            os.rename(os.path.join(self.scratch, log[0]), name, dst_dir_fd=work)     # replaces a link
+            log = (str(iid), name)
+            if self.remove_image:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink("image.raw", dir_fd=work)
+        except OSError as e:
+            logging.warning("[!] %s: scratch/%s: %s", docker_name, iid, e)
+        finally:
+            os.close(work)
+        return log
+
+    # ------------------------------------------------------- end of the pipeline
+
+    PIPELINE_CHECK_SECONDS = 15
+    # After its result the pipeline still stops QEMU and releases the image (up to
+    # RELEASE_TIMEOUT, 180 s)
+    STATUS_WAIT_SECONDS = 300
+
+    def wait_for(self, docker_name, seconds, ready):
+        """Ask ready() once a second until it answers something else than None, and
+        return that. None when the pipeline has ended or, with a limit, the
+        `seconds` are over: then there is nothing left to wait for."""
+        for i in (itertools.count() if seconds is None else range(seconds)):
+            answer = ready()
+            if answer is not None:
+                return answer
+            if self.read_status(docker_name) is not None:
+                return ready()                     # it may have finished just now
+            if i % self.PIPELINE_CHECK_SECONDS == self.PIPELINE_CHECK_SECONDS - 1 \
+                    and not self.pipeline_running(docker_name):
+                time.sleep(1)                      # RUN_DETACHED writes the status after that
+                return ready()
+            time.sleep(1)
+        return None
+
+    def read_status(self, docker_name):
+        """run.sh's exit status (RUN_DETACHED), None while it has not ended."""
+        text = read_regular(self.scratch, docker_name + ".status", limit=16) or b""
+        status = re.fullmatch(rb"([0-9]{1,3})\n", text)
+        return int(status.group(1)) if status else None
+
+    def pipeline_status(self, docker_name, missing=None):
+        """(status, reason) for report(), once the pipeline has ended. `missing`: what we
+        waited for in vain; if the pipeline still runs then, we give up (TIMEOUT)."""
+        status = self.read_status(docker_name)
+        if status is None and not self.pipeline_running(docker_name):
+            time.sleep(1)
+            return self.read_status(docker_name), None
+        if status is None and missing:
+            return int(ExitCode.TIMEOUT), "gave up waiting for %s" % missing
+        if status is None:
+            status = self.wait_for(docker_name, self.STATUS_WAIT_SECONDS, lambda: self.read_status(docker_name))
+        return status, None
+
+    def report(self, docker_name, log, status, reason=None):
+        """Our exit code for a pipeline that ended with `status` (None: unknown). Logs
+        one line unless that is 0. `log`: its log below scratch/, None: the
+        output went to the caller's terminal."""
+        if status == 0:
+            return 0
+        code = ExitCode.INTERNAL
+        if status in list(ExitCode):
+            code = ExitCode(status)
+            reason = reason or self.last_error(log, code)
+        elif status is None:
+            reason = reason or ("the pipeline left no exit status: its container was removed, or it did "
+                                "not end within %d s after its result" % self.STATUS_WAIT_SECONDS)
+        elif status > 128:
+            reason = "run.sh was killed by signal %d" % (status - 128)
+        else:
+            reason = "run.sh or docker exec exited with status %d" % status
+        where = "log: scratch/" + "/".join(log) if log else "see above"
+        logging.error("[-] %s: exit %d (%s): %s (%s)", docker_name, code, code.name,
+                      reason or "no reason given", util.printable(where))
+        return int(code)
+
+    # Characters shown of one log line. The database message has at most about 1500:
     # util.py's reason (1000), the address (253) and the fixed text
     LOG_LINE_MAX = 2000
+    LOG_TAIL_BYTES = 64 * 1024
+    ERROR_LINE = re.compile(r"\[(?:\x1b\[31m)?-(?:\x1b\[0m)?\] (.*)")
 
-    def database_failed(self, docker_name, firmware_log):
-        """True, and logged, when the container could not connect to the database:
-        firmae/pipeline.py says so, with the address, in the second line of its log.
-        The container writes that file, so its text is bounded and made printable."""
-        try:
-            with open(firmware_log, errors="replace") as f:
-                f.readline(self.LOG_LINE_MAX)
-                line = f.readline(self.LOG_LINE_MAX)
-        except OSError:
-            return False
-        start = line.find("container failed")
-        if start == -1:
-            return False
-        logging.error("[-] %s %s", docker_name, util.printable(line[start:].strip()))
-        return True
+    def last_error(self, log, code):
+        """The last "[-] ..." line of the log: firmae/pipeline.py says there why it
+        failed. The last line of all if there is none or after a traceback. The
+        container writes that file, so its text is bounded and made printable."""
+        tail = read_regular(self.scratch, *log, limit=self.LOG_TAIL_BYTES, tail=True) if log else None
+        lines = [line for line in (tail or b"").decode(errors="replace").splitlines() if line.strip()]
+        errors = [m.group(1) for m in map(self.ERROR_LINE.match, lines) if m]
+        if code == ExitCode.INTERNAL and any(line.startswith("Traceback ") for line in lines):
+            errors = []
+        reason = (errors or lines or [""])[-1]
+        return util.printable(reason.strip()[:self.LOG_LINE_MAX])
 
     def run_command(self, core, cmd):
         """Run the user's own command string in a container (`-c` mode)."""
@@ -557,110 +767,139 @@ class docker_helper:
 
     def failed_steps(self, iid):
         """The steps of analyses_all.sh that failed, as "rsf (127), nmap (1)"."""
-        try:
-            with open("{}/scratch/{}/analysis_log/steps".format(self.firmae_root, iid)) as f:
-                steps = [line.split() for line in f]
-        except OSError:
+        data = read_regular(self.scratch, str(iid), "analysis_log", "steps", limit=4096)
+        if data is None:
             return "unknown"
-        return ", ".join("%s (%s)" % tuple(s) for s in steps if len(s) == 2 and s[1] != "0")
+        steps = [line.split() for line in data.decode(errors="replace").splitlines()]
+        return util.printable(", ".join("%s (%s)" % tuple(s) for s in steps if len(s) == 2 and s[1] != "0"))
 
     def check_result(self, firmware, docker_name, brand, iid, is_emulation=True, since=None):
         """Wait for the result file: True or False, or "partial" for an analysis
-        of which only some steps succeeded. With `since` (epoch seconds), a result
-        file older than that belongs to a previous run and is ignored."""
+        of which only some steps succeeded; None when there is none, because the
+        pipeline (e.g. makeImage.sh) failed or the time is up. With `since` (epoch
+        seconds), a result file older than that belongs to a previous run and is ignored."""
         time.sleep(10) # wait until re-run
         if is_emulation:
-            result_path = "{}/scratch/{}/result".format(self.firmae_root, iid)
-            timeout = 2400
+            result_path = (str(iid), "result")
+            timeout = wait_limit(2400, EMULATION_LIMITS)
         else:
-            result_path = "{}/scratch/{}/analysis_log/result".format(self.firmae_root, iid)
-            timeout = 3600
+            result_path = (str(iid), "analysis_log", "result")
+            timeout = wait_limit(3600, ANALYSIS_LIMITS, unset=ANALYSIS_STEP_LIMIT)
 
-        def read_result():
-            try:
-                if since is not None and os.path.getmtime(result_path) < since:
-                    return None
-                with open(result_path) as f:
-                    return f.read().strip()
-            except OSError:
+        def verdict():
+            data = read_regular(self.scratch, *result_path, limit=4096, since=since)
+            result = (data or b"").decode(errors="replace").strip()
+            if not result:                         # an empty file is about to be written
                 return None
-
-        def verdict(result):
             if result == "partial" and not is_emulation:
                 return result
             return result == "true"
-
-        for i in range(timeout):
-            time.sleep(1)
-            result = read_result()
-            if result is not None:
-                return verdict(result)
-            # a pipeline that failed (e.g. makeImage.sh) writes no result file:
-            # do not wait out the whole timeout for it
-            if i % self.PIPELINE_CHECK_SECONDS == self.PIPELINE_CHECK_SECONDS - 1 \
-                    and not self.pipeline_running(docker_name):
-                result = read_result()      # it may have finished just now
-                if result is not None:
-                    return verdict(result)
-                logging.error("[-] %s: the pipeline ended without writing %s", docker_name, result_path)
-                return False
-
-        return False
-
-    PIPELINE_CHECK_SECONDS = 15
+        return self.wait_for(docker_name, timeout, verdict)
 
     def pipeline_running(self, docker_name):
         """True while run.sh (`python3 -m firmae`) still runs in the container.
         When that cannot be determined (docker error), assume it still runs."""
         try:
-            res = sp.run(["docker", "exec", docker_name, "pgrep", "-f", "python3 -m firmae"],
+            res = sp.run(["docker", "exec", docker_name] + list(FIND_PIPELINE),
                          stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=60)
         except (OSError, sp.SubprocessError):
             return True
         return res.returncode != 1      # pgrep: 1 = no such process
 
-    def get_docker_tap_ip(self, docker_name):
-        result = 'None'
+    def prune_logs(self):
+        """FIRMAE_LOCK_PRUNE_DAYS=N (opt-in, see firmae/lockprune.py): also remove the
+        files that runs without an image id and -er runs left in scratch/, when
+        nothing was written to them for N days. With 0 (every free lock) they all
+        stay: else the log of a failed run would be gone at the next start."""
+        from firmae import lockprune
         try:
-            lines = sp.check_output(["docker", "exec", docker_name, "ip", "route"]).decode().strip().splitlines()
-            result = lines[-1].split(' ')[0]
-        except (sp.CalledProcessError, OSError, IndexError) as e:
-            logging.error("[-] %s: %s", docker_name, e)
+            days = lockprune.prune_days()
+        except ValueError:                         # run.sh refuses it and says why
+            return
+        if not days:
+            return
+        try:
+            running = self.get_container_list(with_pause=True)
+            scratch = open_dir(self.firmae_root, "scratch")
+        except (sp.SubprocessError, OSError) as e:
+            logging.debug("[*] old logs not removed: %s", e)
+            return
+        try:
+            oldest = time.time() - days * lockprune.DAY
+            for name in os.listdir(scratch):
+                run = RUN_FILE.fullmatch(name)
+                if not run or run.group(1) in running:
+                    continue
+                with contextlib.suppress(OSError):
+                    info = os.stat(name, dir_fd=scratch, follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_mtime < oldest:
+                        os.unlink(name, dir_fd=scratch)
+                        logging.debug("[*] removed scratch/%s", name)
+        finally:
+            os.close(scratch)
 
-        return result
+# option -> its arguments
+ARGUMENTS = {
+    "-ec": ("brand", "firmware|directory|file.list"),       # check
+    "-ea": ("brand", "firmware|directory|file.list"),       # analyze
+    "-er": ("firmware",), "-ed": ("firmware",),             # run, debug
+    "-c": ("command",), "-s": ("script",),
+}
 
 def print_usage(argv0):
     print("[*] Usage")
-    print("sudo %s [-e, -c, -s] [brand] [firmwre_name]" % argv0)
+    for option, names in ARGUMENTS.items():
+        print("sudo %s %s %s" % (argv0, option, " ".join("<%s>" % n for n in names)))
+    print("-ec: check, -ea: analyze, -er: run, -ed: debug; a .list file has lines \"brand,path\"\n"
+          "-c, -s: run a command or a script in every running FirmAE container")
     return
 
+def docker_error(e):
+    """An exception of subprocess in one line, without the long docker command line."""
+    if isinstance(e, sp.CalledProcessError):
+        return "`%s` exited with status %s (its message is above)" % (" ".join(e.cmd[:2]), e.returncode)
+    if isinstance(e, sp.TimeoutExpired):
+        return "`%s` did not end within %d s" % (" ".join(e.cmd[:2]), e.timeout)
+    return str(e)
+
 def runner(args):
-    """Run one firmware. Returns True on success, False on failure; it does
-    not raise for ordinary errors so a pool worker can report the result."""
+    """Run one firmware. Returns its exit code (_run_core; INTERNAL when we could not
+    run it); it does not raise for ordinary errors so a pool worker can report it."""
     (idx, dh, mode, brand, firmware_path) = args
     if not os.path.isfile(firmware_path):
         logging.error("[-] Can't find firmware file: %s", firmware_path)
-        return False
+        return int(ExitCode.USAGE)
 
-    firmware = os.path.basename(firmware_path)
-    docker_name = 'docker{}_{}'.format(idx, firmware)
-    ok = False
+    docker_name = container_name(idx, os.path.basename(firmware_path))
+    code = int(ExitCode.INTERNAL)
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
-        ok = dh._run_core(idx, mode, brand, firmware_path, docker_name)[1]
-    except DockerSetupError as e:
-        logging.error("[-] %s: not started: %s", docker_name, e)
-        return False
-    except Exception:
-        import traceback
-        traceback.print_exc()
+        try:
+            code = dh._run_core(idx, mode, brand, firmware_path, docker_name)[1]
+        except DockerSetupError as e:
+            logging.error("[-] %s: not started: %s", docker_name, e)
+        except (sp.SubprocessError, OSError) as e:
+            logging.error("[-] %s: %s", docker_name, docker_error(e))
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        # already here: the exception of a signal that comes at the start of the
+        # `finally` block would leave it before the container is stopped
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
     finally:
-        # also runs on Ctrl-C and (run_single) SIGTERM so the container is not left behind
-        with defer_sigterm():
-            try:
-                dh.stop_core(docker_name)
-            except (sp.CalledProcessError, OSError) as e:
-                logging.warning("[-] %s: could not stop container: %s", docker_name, e)
-    return ok
+        # also runs on Ctrl-C and (run_single) SIGTERM so the container is not left behind.
+        # Only one we created: `docker run` can have failed
+        with defer_sigterm(signal.SIGINT):
+            if docker_name in dh.started:
+                try:
+                    dh.stop_core(docker_name)
+                except (sp.SubprocessError, OSError) as e:
+                    logging.error("[-] %s: could not stop this container, it may still be running: %s",
+                                  docker_name, docker_error(e))
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(dh.scratch, docker_name + ".status"))
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)      # else Python cannot end by SIGINT
+    return code
 
 def run_single(args):
     """runner() for one firmware, in this process: SIGTERM (the GUI's Stop) and
@@ -670,6 +909,13 @@ def run_single(args):
     if nohup:
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
     return runner(args)
+
+def pool_worker():
+    """Signals in a worker of the pool: Ctrl-C is main()'s, which then ends the
+    workers with SIGTERM, and that goes through runner()'s cleanup."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise_on_sigterm()
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
 
 def parse_firmware_list(lines):
     """Parse `brand,path` lines of a .list file; bad lines are skipped."""
@@ -683,9 +929,12 @@ def parse_firmware_list(lines):
     return firmwares
 
 def main():
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or sys.argv[1] not in ARGUMENTS \
+            or len(sys.argv) - 2 != len(ARGUMENTS[sys.argv[1]]):
+        if len(sys.argv) > 1:
+            logging.error("[-] Wrong option or number of arguments")
         print_usage(sys.argv[0])
-        exit(1)
+        exit(int(ExitCode.USAGE))
 
     firmae_root=os.path.abspath('.')
     if sys.argv[1] in ['-ec', '-ea', '-er', '-ed']:
@@ -698,14 +947,19 @@ def main():
         except DockerSetupError as e:
             logging.error("[-] %s", e)
             exit(1)
+        if not (os.path.isfile(sys.argv[-1]) or (sys.argv[1] in ['-ec', '-ea'] and os.path.isdir(sys.argv[-1]))):
+            logging.error("[-] Can't find firmware file: %s", sys.argv[-1])
+            exit(int(ExitCode.USAGE))
 
-    dh = docker_helper(firmae_root, remove_image=False)
+    try:
+        dh = docker_helper(firmae_root, remove_image=False)
+    except (sp.SubprocessError, OSError) as e:
+        logging.error("[-] Docker is not available: %s", docker_error(e))
+        exit(1)
+    if sys.argv[1] in ['-ec', '-ea', '-er', '-ed']:
+        dh.prune_logs()
 
     if sys.argv[1] in ['-ec', '-ea']:
-        if len(sys.argv) < 4:
-            print_usage(sys.argv[0])
-            exit(1)
-
         if not os.path.exists(os.path.join(firmae_root, "scratch")):
             os.mkdir(os.path.join(firmae_root, "scratch"))
 
@@ -714,8 +968,9 @@ def main():
         firmware_path = os.path.abspath(sys.argv[3])
         if os.path.isfile(firmware_path) and not firmware_path.endswith('.list'):
             argv = (0, dh, mode, brand, firmware_path)
-            if not run_single(argv):
-                exit(1)
+            code = run_single(argv)
+            if code:
+                exit(code)
 
         elif os.path.isfile(firmware_path) and firmware_path.endswith('.list') \
             or os.path.isdir(firmware_path):
@@ -723,15 +978,17 @@ def main():
 
             if os.path.isdir(firmware_path):
                 firmwares = []
-                for directory, sub_directory, filename_list in os.walk(firmware_path):
-                    for filename in filename_list:
+                # same order as firmware_list() in firmae/__main__.py
+                for directory, sub_directory, filename_list in sorted(os.walk(firmware_path)):
+                    for filename in sorted(filename_list):
                         firmwares.append([brand, os.path.join(directory, filename)])
 
             else:
-                # this accepts firmware list file
-                with open(firmware_path, 'r') as f:
+                # this accepts firmware list file; file names need not be UTF-8
+                with open(firmware_path, 'r', errors="surrogateescape") as f:
                     firmwares = f.read().splitlines()
-                firmwares = parse_firmware_list(firmwares)
+                # docker takes a relative directory for the name of a volume
+                firmwares = [[brand, os.path.abspath(path)] for brand, path in parse_firmware_list(firmwares)]
 
             if not firmwares:
                 logging.error("[-] No firmware to process")
@@ -747,64 +1004,83 @@ def main():
             logging.info("[*] Using %d cores ..." % (num_cores))
             t0 = time.time()
 
-            p = mp.Pool(num_cores)
-            results = []
-            for idx, firmware in enumerate(firmwares):
-                brand, firmware = firmware
-                arg=(idx, dh, mode, brand, firmware)
-                results.append((firmware, p.apply_async(runner, args=(arg,))))
-                time.sleep(1)
-            p.close()
-            p.join()
+            # we end the workers with SIGTERM: accept it here too when our caller ignores it
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            raise_on_sigterm()
+            p, results = None, []
+            try:
+                # A signal must not come up in the hooks of os.fork(): Python drops its exception
+                # there, and a lock of logging stays taken. pool_worker() accepts them again, the
+                # threads of the pool never do: one of them would take the signal, and p.join() go on
+                with defer_sigterm(signal.SIGINT):
+                    p = mp.Pool(num_cores, pool_worker)
+                for idx, firmware in enumerate(firmwares):
+                    brand, firmware = firmware
+                    arg=(idx, dh, mode, brand, firmware)
+                    results.append((firmware, p.apply_async(runner, args=(arg,))))
+                    time.sleep(1)
+                p.close()
+                p.join()
+            except (KeyboardInterrupt, SystemExit) as stop:
+                # terminate() drops what is queued, sends each worker one SIGTERM (see
+                # pool_worker()) and waits for it. Repeat that signal: Python ignores
+                # the exception of its handler when it comes up in a __del__
+                def end_workers(*_):
+                    workers = mp.active_children()
+                    for w in workers:
+                        w.terminate()
+                    if not workers:      # terminate() waits for a lock that one of them has taken along
+                        signal.setitimer(signal.ITIMER_REAL, 0)
+                        raise stop
+                signal.signal(signal.SIGALRM, end_workers)
+                if p is not None:
+                    signal.setitimer(signal.ITIMER_REAL, 1, 1)
+                    p.terminate()
+                    p.join()
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                raise
 
             failed = []
             for firmware, res in results:
                 try:
-                    ok = res.get()
+                    code = res.get()
                 except Exception as e:
                     logging.error("[-] %s: worker error: %s", firmware, e)
-                    ok = False
-                if not ok:
-                    failed.append(firmware)
+                    code = int(ExitCode.INTERNAL)
+                if code:
+                    failed.append((firmware, code))
 
             logging.info("[*] Processing %d firmware done. (%0.4fs)",
                          len(firmwares), time.time() - t0)
             if failed:
                 logging.error("[-] %d of %d firmware failed: %s",
-                              len(failed), len(firmwares), ", ".join(failed))
-                exit(1)
+                              len(failed), len(firmwares), ", ".join("%s (exit %d)" % f for f in failed))
+                exit(failed[0][1])            # the first failure, like ./run.sh <directory>
 
     elif sys.argv[1] in ['-er', '-ed']:
-        if len(sys.argv) < 3:
-            print_usage(sys.argv[0])
-            exit(1)
-
         mode = '-' + sys.argv[1][-1]
         firmware_path = os.path.abspath(sys.argv[2])
-        if os.path.isfile(firmware_path):
-            argv = (0, dh, mode, "auto", firmware_path)
-            if not run_single(argv):
-                exit(1)
+        argv = (0, dh, mode, "auto", firmware_path)
+        code = run_single(argv)
+        if code:
+            exit(code)
 
-    elif sys.argv[1] == '-c':
-        if len(sys.argv) != 3:
-            print_usage(sys.argv[0])
+    elif sys.argv[1] in ['-c', '-s']:
+        run = dh.run_command if sys.argv[1] == '-c' else dh.run_script
+        cores = dh.get_container_list()
+        if not cores:
+            logging.error("[-] No running FirmAE container: nothing was run")
             exit(1)
-
-        cmd = sys.argv[2]
-        for core in dh.get_container_list():
+        for core in cores:
             print(core)
-            print(dh.run_command(core, cmd))
-
-    elif sys.argv[1] == '-s':
-        if len(sys.argv) != 3:
-            print_usage(sys.argv[0])
-            exit(1)
-
-        script = sys.argv[2]
-        for core in dh.get_container_list():
-            print(core)
-            print(dh.run_script(core, script))
+            print(run(core, sys.argv[2]))
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        logging.error("[-] interrupted")
+        # Still end by SIGINT (a shell sees 130), only without the traceback: after
+        # a normal exit with 130 a shell loop around us would start the next run
+        sys.excepthook = lambda *exc: None
+        raise

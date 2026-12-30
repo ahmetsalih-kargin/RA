@@ -14,6 +14,10 @@ psql_ip = ""
 # rows of more than 2704 bytes
 MAX_NAME_BYTES = 2600
 
+# object.hash of the object that all symbolic links refer to (a link has no
+# content of its own, but object_to_image.oid must name an object). Not an MD5.
+LINK_HASH = "symlink"
+
 
 def _md5_stream(fobj):
     """MD5 of a file object, read in 64 KiB blocks (members can be huge)."""
@@ -100,6 +104,21 @@ def createObjects(hashes, cur):
     return res
 
 
+def getLinkOid(iid, cur):
+    """The id of the LINK_HASH object, created on first use. It used to be the
+    constant 1, whatever object that was; and there is no object 1 if the first
+    import into a new database was rolled back (a sequence does not go back), so
+    every image with a link failed from then on. Links that an earlier version
+    stored for this image go: insertObjectToImage() adds them again."""
+    oid = getOids([(None, LINK_HASH)], cur)[LINK_HASH]
+    cur.execute(
+        """DELETE FROM object_to_image """
+        """WHERE iid = %(iid)s AND NOT regular_file AND oid <> %(oid)s""",
+        {"iid": iid, "oid": oid},
+    )
+    return oid
+
+
 def insertObjectToImage(iid, files2oids, links, cur):
     # object_to_image has UNIQUE (oid, iid, filename): re-importing the same
     # image must not fail, but real database errors are raised to the caller.
@@ -124,12 +143,15 @@ def insertObjectToImage(iid, files2oids, links, cur):
             for x in files2oids
         ],
     )
+    if not links:
+        return
+    linkOid = getLinkOid(iid, cur)
     cur.executemany(
         query,
         [
             {
                 "iid": iid,
-                "oid": 1,
+                "oid": linkOid,
                 "filename": dbText(x[0]),
                 "regular_file": False,
                 "uid": None,

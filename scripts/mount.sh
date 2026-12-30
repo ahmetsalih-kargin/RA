@@ -12,7 +12,7 @@ else
     exit 1
 fi
 
-if check_number $1; then
+if check_number "${1-}"; then
     echo "Usage: mount.sh <image ID>"
     exit 1
 fi
@@ -24,16 +24,14 @@ if check_root; then
 fi
 
 echo "----Running----"
-WORK_DIR=`get_scratch ${IID}`
 IMAGE=`get_fs ${IID}`
 IMAGE_DIR=`get_fs_mount ${IID}`
 
-echo "----Adding Device File----"
-#/usr/bin/qemu-nbd --connect=/dev/${NBD} "${IMAGE}"
-kpartx -a -s -v "${IMAGE}"
-sleep 1
-
-DEVICE=`get_device`
+# a second read-write mount through another loop device would damage the file system
+if mountpoint -q "${IMAGE_DIR}"; then
+    echo "Error: ${IMAGE_DIR} is already mounted!"
+    exit 1
+fi
 
 echo "----Making image directory----"
 if [ ! -e "${IMAGE_DIR}" ]
@@ -41,6 +39,12 @@ then
         mkdir "${IMAGE_DIR}"
 fi
 
+echo "----Adding Device File----"
+DEVICE=`add_partition "${IMAGE}"`
+
 echo "----Mounting----"
-#sudo /bin/mount /dev/nbd0p1 "${IMAGE_DIR}"
-mount "${DEVICE}" "${IMAGE_DIR}"
+# (mount_partition: nodev,nosuid, the image holds untrusted files)
+if ! mount_partition "${DEVICE}" "${IMAGE_DIR}"; then
+    del_partition "${DEVICE%p1}"
+    exit 1
+fi

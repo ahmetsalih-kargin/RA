@@ -11,15 +11,14 @@ The pipeline takes a slot right after the firmware lock (a second run of the
 same firmware fails with BUSY at once and never waits) and gives it back in its
 final cleanup, after release_emulation has returned. What a free slot says
 about the run that held it depends on how that run ended:
-- normal end, a failed stage, one SIGINT/SIGTERM/SIGHUP: the running stage's
+- normal end, a failed stage, SIGINT/SIGTERM/SIGHUP: the running stage's
   process group is stopped first (run_with_timeout) and the slot is held until
   release_emulation has returned, so the run's QEMU, mounts, loop devices and
   TAPs have been torn down -- as far as release_emulation managed: its exit
-  status is not checked, the slot is given back either way.
-- release_emulation runs into pipeline.RELEASE_TIMEOUT (180 s), or a second
-  signal arrives during the cleanup: the bash running it is killed, nothing
-  waits for the commands it had started, and the slot is given back while the
-  teardown may still be going on.
+  status is not checked, the slot is given back either way. A second signal
+  does not cut this short.
+- release_emulation runs into pipeline.RELEASE_TIMEOUT (180 s): its process
+  group is killed and the slot is given back, however far the teardown got.
 - SIGKILL of the FirmAE process (also the OOM killer): the kernel drops the
   flock at once, but the stages run in their own sessions
   (start_new_session=True), so a running stage and its QEMU live on and

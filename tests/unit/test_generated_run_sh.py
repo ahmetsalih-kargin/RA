@@ -8,6 +8,7 @@ preparation failure. No root, no real QEMU, mount or TAP.
 
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -155,6 +156,38 @@ def test_image_preparation_failure_releases_the_loop_device(world):
     assert not any(x.startswith("tunctl") for x in c)
 
 
+@pytest.mark.parametrize("backing,detached", [("/of/another/run/image.raw", 1), (None, 1), ("same", 2)])
+def test_a_signal_during_the_detach_does_not_detach_twice(world, backing, detached):
+    """del_partition waits a second after `losetup -d`. A signal in that second
+    runs cleanup(), and by then the loop device can belong to another run."""
+    file = world.base / "block" / "fakeloop0" / "loop" / "backing_file"
+    file.parent.mkdir(parents=True)
+    file.write_text("%s\n" % (world.work / "image.raw"))
+    after = {None: 'rm "%s"' % file, "same": ":"}.get(backing, 'echo "%s" > "%s"' % (backing, file))
+    with open(world.root / "firmae.config", "a") as f:
+        f.write('SYS_BLOCK="%s"\ndel_partition () { %s; echo "del_partition $1" >> "$LOG"; sleep 1; }\n'
+                % (world.base / "block", after))
+    p = world.start()
+    world.wait_for("del_partition")
+    p.send_signal(signal.SIGTERM)
+    out, _ = p.communicate(timeout=30)
+    assert p.returncode == 143, out
+    c = world.calls()
+    # "same": the signal came before the detach, the device is still ours
+    assert c.count("del_partition /dev/fakeloop0") == detached
+    assert not any(x.startswith("qemu start") for x in c)
+
+
+@pytest.mark.parametrize("mode", ["run.sh", "run_boot.sh"])
+def test_qemu_does_not_get_the_database_password(world, mode):
+    world.stub("qemu-system-mipsel", 'env > "%s"; echo "qemu start $$" >> "$LOG"' % (world.base / "env"))
+    p = world.start(mode, FIRMAE_DB_PASSWORD="not-for-the-guest", PGPASSWORD="not-for-the-guest", KEPT="1")
+    out, _ = p.communicate(timeout=60)
+    env = (world.base / "env").read_text()
+    assert p.returncode == 0 and "KEPT=1\n" in env, out
+    assert "PASSWORD" not in env and "not-for-the-guest" not in env
+
+
 @pytest.mark.parametrize("mode,kernel_args,debug_lines", [
     ("run.sh", "user_debug=0 firmadyne.syscall=1", 1),
     ("run_debug.sh", "user_debug=0 firmadyne.syscall=1", 1),
@@ -166,7 +199,9 @@ def test_the_mode_comes_from_the_name_run_sh_was_started_as(world, mode, kernel_
     out, _ = p.communicate(timeout=60)
     assert p.returncode == 0, out
     args = next(c for c in world.calls() if c.startswith("qemu args "))
-    assert args.startswith("qemu args -s -S -m 1024 ") == (mode == "run_boot.sh")
+    # gdb's port gives control over QEMU without a password: loopback only
+    assert args.startswith("qemu args -gdb tcp:127.0.0.1:1234 -S -m 1024 ") == (mode == "run_boot.sh")
+    assert " -s " not in args and args.count("-gdb") == (mode == "run_boot.sh")
     assert (" %s -serial " % kernel_args) in args
     debug = (world.image / "firmadyne" / "debug.sh").read_text()
     assert debug.count("\n") == debug_lines and debug.startswith("#!/firmadyne/sh\n")
@@ -276,6 +311,39 @@ def test_exported_cdpath_changes_nothing(world, tmp_path, cwd):
     assert p.returncode == ref.returncode == 0, out
     assert out == ref_out and norm(world.calls(), p.pid) == ref_calls
     assert str(decoy) not in out and not any(str(decoy) in c for c in world.calls())
+
+
+@pytest.mark.parametrize("how", ["from the FirmAE directory", "absolute", "inside", "from the image", "link"])
+@pytest.mark.parametrize("name", ["run.sh", "run_debug.sh", "run_boot.sh"])
+def test_the_files_of_another_firmware_do_not_start_this_one(world, tmp_path, how, name):
+    """scratch/<IID>.replaced-<time>/ (firmae/pipeline.py): its run.sh has the image ID,
+    which is another firmware's by now."""
+    old = world.root / "scratch" / "1.replaced-20261226-120000"
+    shutil.copytree(world.work, old, symlinks=True)
+    os.symlink(old / name, tmp_path / ("my_" + name))
+    argv0, cwd = {"from the FirmAE directory": ("./scratch/%s/%s" % (old.name, name), world.root),
+                  "absolute": (str(old / name), world.root), "inside": ("./" + name, old),
+                  "from the image": ("../%s/%s" % (old.name, name), world.work),
+                  "link": (str(tmp_path / ("my_" + name)), world.root)}[how]
+    p = world.start(cwd=cwd, argv0=argv0, QEMU_EXIT_AFTER="0.1")
+    out, _ = p.communicate(timeout=60)
+    assert p.returncode == 1 and world.calls(firewall=True) == []
+    assert "%s was set aside: image 1 is another firmware now" % old in out and "move it back to scratch/1 " in out
+
+
+@pytest.mark.parametrize("how", ["inside", "link", "scratch is a link"])
+def test_the_image_itself_starts_from_anywhere(world, tmp_path, how):
+    argv0, cwd = "./run.sh", world.work
+    if how == "link":
+        os.symlink(world.run_sh, tmp_path / "1.replaced-x")
+        argv0, cwd = str(tmp_path / "1.replaced-x"), world.root
+    elif how == "scratch is a link":
+        os.rename(world.root / "scratch", tmp_path / "disk")
+        os.symlink(tmp_path / "disk", world.root / "scratch")
+        argv0, cwd = "./scratch/1/run.sh", world.root
+    p = world.start(cwd=cwd, argv0=argv0, QEMU_EXIT_AFTER="0.1")
+    out, _ = p.communicate(timeout=60)
+    assert p.returncode == 0 and any(c.startswith("qemu start") for c in world.calls()), out
 
 
 def test_failed_ipv6_setup_never_runs_qemu(world):

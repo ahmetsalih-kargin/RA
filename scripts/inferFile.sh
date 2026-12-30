@@ -7,6 +7,11 @@ LC_ALL=C
 BUSYBOX="/busybox"
 # the only paths accepted as init candidates
 SANE_PATH='^/[A-Za-z0-9_./+,:@%=~#-]+$'
+# init candidates written to /firmadyne/init, besides preInit.sh. Each of them is
+# emulated and checked, which takes up to a quarter of an hour, and the firmware
+# decides how many there are. The firmware tested so far had one or two.
+# (makeNetwork.py has the same limit: MAX_INIT_CANDIDATES)
+MAX_CANDIDATES=16
 
 # init candidates, one per line, in the order they are tried
 list_candidates() {
@@ -29,11 +34,16 @@ list_candidates() {
 if [ "$FIRMAE_BOOT" = true ]; then
   # the whole list first (the loop changes the image), unique in the original order
   CANDIDATES=$(list_candidates | "${BUSYBOX}" awk '!u[$0]++')
+  COUNT=0
   printf '%s\n' "${CANDIDATES}" | while IFS= read -r FILE
   do
     [[ "${FILE}" =~ ${SANE_PATH} ]] || continue
     if [[ -d "${FILE}" ]]; then
       continue
+    fi
+    if [[ ${COUNT} -ge ${MAX_CANDIDATES} ]]; then
+      echo "[!] Warning: more than ${MAX_CANDIDATES} init candidates; the rest is ignored"
+      break
     fi
     if [[ ! -e "${FILE}" ]]; then # can't found original file (symbolic link or just file)
       if [[ -h "${FILE}" ]]; then # remove old symbolic link
@@ -56,6 +66,7 @@ if [ "$FIRMAE_BOOT" = true ]; then
     fi
     if [[ -e "${FILE}" ]]; then
       printf '%s\n' "${FILE}" >> /firmadyne/init
+      COUNT=$((COUNT + 1))
     fi
   done
 fi

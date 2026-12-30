@@ -12,7 +12,9 @@ fi
 # started from scripts/ too: everything below uses paths from the project root
 cd "${FIRMAE_DIR}" || exit 1
 
-if check_number $1; then
+# The ID as it is in the paths and in the database, nothing that only has the
+# same value: "07" deleted the row of image 7, but not scratch/7 and images/7.*.
+if ! [[ "${1-}" =~ ^(0|[1-9][0-9]{0,9})$ ]]; then
     echo "Usage: $0 <image ID>"
     echo "This script deletes a whole project"
     exit 1
@@ -74,6 +76,11 @@ fi
 
 if [ -f ./images/${IID}.kernel ]; then
     sudo rm ./images/${IID}.kernel
+fi
+
+# whose files these were (firmae/pipeline.py; the other copy is in scratch/<IID>)
+if [ -f ./images/${IID}.md5 ]; then
+    sudo rm ./images/${IID}.md5
 fi
 
 if [ -d ./scratch/${IID}/ ]; then

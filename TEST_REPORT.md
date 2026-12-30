@@ -1,5 +1,95 @@
 # FirmAE Test Raporu
 
+## 26 Aralık 2026 — Orta ve düşük öncelikli bulgular
+
+Bu bölüm [SECURITY.md](SECURITY.md) içindeki S39-S47 düzeltmeleri ve aynı günkü [diğer değişiklikler](CHANGELOG.md) içindir.
+
+Birim testleri 30 Aralık 2026'da son kodla yapıldı, yalnızca panel testleri 26 Aralık tarihlidir. WSL tablosundaki WNAP320 ve DIR-868L analizleri ile ilk Docker tablosu 26 Aralık'ta ölçüldü. Bunlardan sonra program dosyalarından yalnızca `docker-helper.py` (koşuların durdurulması) ve `scripts/util.py` (veritabanı bağlantısının süre sınırı) değişti. WSL tablosundaki diğer koşulardan sonra ayrıca `analyses/fuzzer` altındaki üç dosya ile `firmae.config` değişti. `firmae.config` içinde önceki bir koşudan kalan aygıt ve kuralların iletileri değişti. Durdurma tablosu son kodla ölçüldü.
+
+| Birim testleri | Sonuç |
+| --- | --- |
+| Tam birim paketi (WSL, root değil) | 4.079 test geçti, 26 test atlandı, başarısız test yok. Atlananların 16'sı `node`, dördü root yetkisi, ikisi Scrapy, ikisi `wsl.exe`, ikisi Windows ister. |
+| Root işaretli testler | 2 test geçti. |
+| Root ile, ayrı bir ağ ad alanında | `test_analysis_confinement` ve `test_guest_isolation` dosyalarında 79 test geçti. |
+| Root ile beş dosya | `test_image_py`, `test_extractuser`, `test_hwprofile_integration`, `test_lock_dirs` ve `test_infer_file` dosyalarında 239 test geçti, 2 test atlandı. Atlananlar root olmayan durumu sınar. |
+| Root ile 14 dosya daha | 858 test geçti, 6 test atlandı, 82 test başarısız oldu. Aynı 82 test son düzeltmelerden önceki kodda da başarısız olur. |
+| Panel testleri, Windows kopyasında | 154 test geçti, 17 test atlandı. `node` isteyen testler burada çalıştı. Koşu 26 Aralık'ta yapıldı ve yinelenmedi. `gui/` altındaki hiçbir dosya o koşudan sonra değişmedi. |
+
+`test_pipeline_owner.py` dosyası ve `test_analysis_step_limit.py` içindeki bir test root ile çalıştırıldığında başarısız olur. Neden testlerin hazırlık kodudur. İkisi de normal kullanıcıyla geçer. `test_pipeline_owner.py` 30 Aralık'ta root ile çalıştırılmadı. Tablodaki 82 başarısız testin incelenen nedenleri root ile çalışmaktan gelir: `firmae-qemu` hesabı yoktur ve root, tarayıcı kullanıcısı olarak reddedilir. 82 testin tümü incelenmedi.
+
+| Gerçek koşu (WSL) | Sonuç |
+| --- | --- |
+| `-c` WNAP320 | Çıkış kodu 0, 412,3 saniye. `web` ve `ping` `true`. |
+| `-c` DIR-868L | Çıkış kodu 0, 446,8 saniye. `web` ve `ping` `true`. |
+| `-a` WNAP320 | Çıkış kodu 0, 187,5 saniye, `result=partial`. `initializer`, `nmap`, `fuzzer_ci` ve `fuzzer_bof` 0, `rsf` 127. RouterSploit alt modülü indirilmemişti. `ci` ve `bof` günlüklerinin her birinde 12 `[+]` satırı var. Hepsi giriş yapmadan açılan sayfaları bildirir, komut enjeksiyonu bulgusu değildir. |
+| `-a` DIR-868L | Çıkış kodu 0, 1.765,8 saniye, `result=partial`. `initializer` 0, `nmap` 0, `fuzzer_ci` 50, `guest 50`. Ayrıntılar aşağıdadır. |
+| `-r` WNAP320 ve DIR-868L | Web yanıt verdi. Ctrl-C sonrası çıkış kodu 130, 0,8 ve 0,9 saniye. |
+| `-d` WNAP320 ve DIR-868L | WNAP320 konsolu komutlara yanıt verdi. DIR-868L (`armel`) konsolu açıldı ama komutlara yanıt vermedi, web servisi çalışıyordu. |
+| `-b` WNAP320 | gdb portu yalnızca `127.0.0.1:1234` adresinde dinledi. Ana makinenin diğer iki adresinden bağlantı reddedildi. Çalışma gdb ile sürdürülünce web servisi açıldı. |
+| Aynı adresli iki imaj, `FIRMAE_MAX_PARALLEL=2` | Birinci imajın analizi sürerken ikincinin `-c` koşusu 0 ile bitti, `-a` koşusu 60 ile reddedildi. Birincinin adımları ve `[+]` sayıları tek başına yapılan koşuyla aynıydı. |
+| Kimliğin başka bir firmware'e geçmesi | Root ile ve gerçek PostgreSQL ile denendi. Eski çıktıların tümü kenara alındı, yalnızca `image.raw` silindi. Dosyaların boyutları, izinleri ve SHA-256 değerleri aynı kaldı. Çıktılar geri taşındıktan sonra aynı firmware yeniden çalıştı. |
+| SIGTERM ve Ctrl-C | SIGTERM 0,2 saniyede 143, fuzzer sırasında Ctrl-C 2,0 saniyede 130 verdi. |
+| `FIRMAE_TIMEOUT_ANALYSIS_STEP=12` | `initializer`, `fuzzer_ci` ve `fuzzer_bof` 124, `nmap` 0, `rsf` 127. `result=partial`, çıkış kodu 0. |
+| Veritabanı parolası | QEMU, Chrome, `nmap` ve `initializer.py` parolayı ortamında taşımadı. İşlem hattı, `run_mode.sh`, `analyses_all.sh` ve fuzzer hâlâ taşıyor. |
+| Kalıntı | Tamamlanan koşulardan sonra süreç, TAP, yalıtım kuralı, loop aygıtı veya bağlı imaj kalmadı. |
+
+**DIR-868L ve HNAP girişi.** Bu turun ilk hali HNAP girişini bozmuştu. Hatayı birim testleri değil, yalnızca gerçek koşu gösterdi. Eski kod girişte hesapladığı anahtarı saklamıyordu ve sonraki istekleri boş anahtarla imzalıyordu. DIR-868L bunu kabul ediyordu. İlk düzeltme anahtarı saklamaya başladı, ama yalnızca `admin` parolasını denedi ve girişin başarılı olup olmadığına bakmadı. Emülasyondaki gerçek firmware bu anahtarla imzalanan istekleri reddetti ve girişli 526 HNAP isteğinin hiçbiri XML yanıtı almadı. Testlerdeki taklit cihaz gerçek firmware'den daha hoşgörülü olduğu için testler geçmişti. Koşu elle durduruldu (143) ve giriş yeniden yazıldı. Son kodla girişli 421 istekten 335'i XML yanıtı aldı. 25 Aralık koşusunun günlüğünde de aynı sayılar vardı. Taklit cihaz artık yanlış imzayı gerçek firmware gibi reddeder.
+
+Son koşuda `ci` adımı 6 bulgu yazdı. Her bulgunun numarası, konukta çalıştırılan bir komutun satırında bulundu. Fuzzer sürerken konuk kendi adresini kaldırdı (`ip addr del 192.168.0.1/24`). Buna hangi isteğin yol açtığı bilinmiyor. `fuzzer_ci` son yanıttan yaklaşık 100 saniye sonra 50 ile bitti. `fuzzer_bof` başladı ama ilk beş isteği yanıtsız kaldı. Analiz son yanıttan yaklaşık üç dakika sonra `guest 50` ile durduruldu. Bu koşudaki sınır 120 saniyeydi. `bof` adımı bu nedenle DIR-868L üzerinde doğrulanmadı.
+
+**Kapsam sınırı (WSL).** Koşular dışarıya bağlantısı olmayan ayrı bir ağ ad alanında yapıldı. Bu alanın `eth0` aygıtı 16 koşuda dinlendi. 15 koşuda konuk adresi taşıyan bir paket görülmedi. DIR-868L `-r` koşusunun ilk saniyelerinde, TAP hazır olmadan önce, konuk adresinin 80 portuna üç bağlantı isteği çıktı. Bunları FirmAE değil, web yanıtını yoklayan test betiği gönderdi. Betiğin eski yoklama döngüsü FirmAE olmadan tek başına çalıştırıldığında aynı istekler görüldü. FirmAE'nin kendi web denetimi bekleyerek başlar ve her zaman TAP aygıtına bağlıdır. Gerçek Chrome'u, chromedriver yerine yerel bir taklit sürdü. Konuk NVRAM kütüphaneleri yeniden derlendi ve imajlar bunlarla oluşturuldu, ama yalnızca test kopyasında. `binaries/local` hâlâ 23 Aralık tarihli kütüphaneleri içerir. Şunlar denenmedi: RouterSploit, işlem hattının SIGKILL ile sonlandırılması ve gerçek fuzzer sırasında konuğun yeniden başlaması. Girişin `lock` ve `reboot` yanıtları yalnızca birim testleriyle sınandı.
+
+**Docker.** Aşağıdaki koşular 26 Aralık'ta gerçek Docker Desktop ve WSL ile yapıldı. `fcore:24.04` imajı bu turun koduyla 795 saniyede derlendi. Yeni konuk NVRAM kütüphaneleri kullanıldı ve veritabanı WSL'deydi. Koşular elle başlatıldı, günlükler sonradan incelendi.
+
+| Gerçek koşu (Docker) | Sonuç |
+| --- | --- |
+| `-ec` WNAP320 | Çıkış kodu 0, 423,5 saniye. `result`, `web` ve `ping` `true`, adres `192.168.0.100`. |
+| Bu koşu sürerken aynı firmware ile ikinci `-ec` | Çıkış kodu 75 (`BUSY`). İlk koşu etkilenmedi. |
+| `-ea` WNAP320, üç kez | Çıkış kodu 0, `result=partial`. Üçünde de `initializer`, `nmap`, `fuzzer_ci` ve `fuzzer_bof` 0, `rsf` 127. RouterSploit kurulu değildi. Analiz süresi ilk koşuda 177 saniyeydi. Yardımcı diğer ikisinin her biri için 164,6 saniye bildirdi (emülasyon denetiminin sonundan analizin sonuna kadar). İlk iki koşuda `ci` ve `bof` adımları 12'şer bulgu yazdı, hepsi bilgi sızıntısı türündedir. Üçüncüde bulgular sayılmadı, günlük boyutları aynıydı. Açık portlar 22, 80 ve 443. |
+| `-ec` DIR-868L | Çıkış kodu 0, 458,3 saniye. `web` ve `ping` `true`, adres `192.168.0.1`. Konteynerin kuralları konuktan gelen 5 IPv4 paketini düşürdü. |
+| `-ea` DIR-868L | Çıkış kodu 0, `result=partial`. `initializer` 0, `nmap` 0, `fuzzer_ci` 50, `guest 50`. Konteynerin kuralları konuktan gelen 75 IPv4 paketini düşürdü. Ayrıntılar aşağıdadır. |
+| Var olmayan firmware yolu | Çıkış kodu 2. İleti: `Can't find firmware file`. |
+| `-ea` WNAP320, 70. saniyede SIGINT (`timeout` ile) | Sinyal, `initializer` adımının Chrome'u çalışırken yalnızca `docker-helper.py` sürecine gönderildi. Çıkış kodu 130. Koşu 78,3 saniyede bitti, bunun yaklaşık 8 saniyesi temizlikti. Analiz sonucu yazılmadı. Bilgisayardaki diğer konteynerler değişmedi. Bir kusur görüldü: temizlikten sonra ekrana bir Python hata dökümü (traceback) yazıldı. Bu kusur giderildi ve durdurma aşağıda yeniden denendi. |
+| `-ea` WNAP320, beklenmedik kesinti | Analiz sonucu yazılmadı. Ayrıntılar aşağıdadır. |
+| Kalıntı | Hiçbir koşudan sonra FirmAE konteyneri, QEMU süreci, loop aygıtı, TAP veya iptables kuralı kalmadı. |
+
+WNAP320 analizlerinde `initializer` gerçek Chrome'u, Selenium Manager'ın indirdiği chromedriver ile sürdü. WSL koşularında chromedriver yerine bir taklit kullanıldığı için bu yol bu turda ilk kez gerçekten çalıştı.
+
+DIR-868L analizinde geçerli girişle 421 istek gönderildi. 6 bulgu, WSL koşusundakiyle aynı 5 sayfadadır. Konuk daha sonra yanıt vermeyi bıraktı ve kalan adımlar çalışmadı. `bof` adımı bu nedenle DIR-868L üzerinde Docker'da da doğrulanmadı. Analiz süresi 1.683 saniyeydi. Bilgisayar bu koşu sırasında yaklaşık 15 dakika uyku durumunda kaldı. Toplam süre (2.555 saniye) bu yüzden WSL koşusunun süresiyle (1.766 saniye) karşılaştırılamaz. Analiz süresi de uykudan etkilenmiş olabilir.
+
+Beklenmedik kesintide, koşuyu başlatan oturum WNAP320 analizinin ortasında kapandı. Günlükte `stopping the running stage and releasing the image` iletisi var. Ardından QEMU 15 numaralı sinyalle (SIGTERM) sonlandı ve TAP silindi. `docker-helper.py` sürecinin hangi sinyali aldığı kaydedilmedi.
+
+**Docker koşusunu durdurma.** İlk Docker tablosundan sonra yardımcının durdurma kodu değişti ([değişiklik geçmişi](CHANGELOG.md)). Aşağıdaki altı koşu 30 Aralık'ta 16.19-16.22 arasında son kodla ve gerçek Docker'da yapıldı. Koşular sözde terminalde başlatıldı, bu nedenle Ctrl-C ön plandaki süreç grubunun tamamına ulaştı.
+
+| Durdurulan koşu | Sonuç |
+| --- | --- |
+| `-ea` WNAP320, analiz sürerken 75. saniyede Ctrl-C | Çıkış kodu 130, 7,6 saniye sonra bitti. Analiz sonucu yazılmadı. |
+| Bu koşu sürerken aynı firmware ile ikinci `-ec`, temizliği sırasında Ctrl-C | İkinci koşu 75 (`BUSY`) ile kendiliğinden bitti. Ctrl-C bu ileti göründüğü anda gönderildi. Çıkış kodu 130, 6,4 saniye sonra bitti. Konteyneri kaldırıldı, ilk koşu etkilenmedi. |
+| `.list` (WNAP320 ve DIR-868L, `-ec`), 2. saniyede Ctrl-C | Henüz konteyner yoktu. Çıkış kodu 130, 4,5 saniye sonra bitti. |
+| Aynı liste, 16. ve 17. saniyelerde Ctrl-C | İki konteyner de çalışıyordu. Çıkış kodu 130, ilk Ctrl-C'den 4,2 saniye sonra bitti. |
+| Aynı liste, 16. saniyede süreç grubuna SIGTERM | Çıkış kodu 143, 4,1 saniye sonra bitti. |
+| Aynı liste, 16. saniyede süreç grubuna SIGHUP | Çıkış kodu 129, 5,1 saniye sonra bitti. |
+
+Altı koşuda da Python hata dökümü yazılmadı. FirmAE konteyneri, QEMU süreci, loop aygıtı, TAP veya iptables kuralı kalmadı. Bilgisayardaki diğer konteynerler değişmedi. 26 Aralık'ta 22.13-22.15 arasında son düzeltmelerden önceki yardımcıyla yapılan dört koşu (Ctrl-C ve SIGTERM) aynı sonucu verdi, bunların birinde Ctrl-C ilk konteyner hazırlanırken geldi.
+
+**Kapsam sınırı (Docker).** Bu turda Docker'da şunlar denenmedi: `-er`, `-ed`, sonuna kadar süren bir dizin veya `.list` koşusu, paneldeki Docker işleri ve başka firmware'ler. `.list` koşuları yalnızca başlatılıp durduruldu.
+
+Bu turda eklenen test dosyaları (`tests/unit/`):
+
+| Dosya | Neyi sınar? |
+| --- | --- |
+| `test_pipeline_owner.py` | Başka bir firmware'in çıktılarının kenara alınması, md5 işaretleri |
+| `test_pipeline_robustness.py` | Kesilen koşular, beklenmeyen hatalar, olağan dışı dosya adları |
+| `test_gui_login.py`, `test_gui_app.py` | Panel girişi, panelin başlaması ve kapanması, sayfanın kendi kodu (`node` gerekir) |
+| `test_gui_jobs.py` | Paneldeki işlerin ayarları, canlı günlüğü ve durdurulması |
+| `test_analysis_step_limit.py` | Analiz adımlarının süre sınırı |
+| `test_fuzzer_requests.py` | Giriş isteyen, yanıt vermeyen veya çöken bir cihaza karşı fuzzer |
+| `test_guest_scripts.py` | Konuktaki `network.sh` ve `run_service.sh` |
+| `test_manual_image_scripts.py` | `delete.sh`, `mount.sh` ve `umount.sh` |
+| `test_collect_result.py` | `util/collect_result.py` |
+
+Bu dosyalardaki cihazlar, loop aygıtları ve veritabanı taklittir, gerçek emülasyon yapmazlar.
+
 ## 25 Aralık 2026 — Güvenlik düzeltmeleri
 
 Bu koşular [SECURITY.md](SECURITY.md) içindeki S34-S38 düzeltmelerini ölçer. İlk iki tablo incelemeden geçmiş kodu ölçer. Bu koşulardan sonra dört küçük düzeltme daha yapıldı. [Son kodun sonuçları](#son-kodun-sonuçları) onların altındadır. Her koşuda FirmAE'den bağımsız bir koruma, yerel ağa giden paketleri saydı. İlk iki tablodaki tüm koşularda sonuç 0 paketti.
@@ -47,7 +137,7 @@ Aşağıdaki testler ve koşular 25 Aralık 2026'da dört küçük düzeltmeyi d
 
 25 Aralık'taki tüm Docker koşuları Docker Desktop üzerinde `FIRMAE_DOCKER_DB_HOST=host.docker.internal` ve `FIRMAE_DB_PORT=5433` ayarlarıyla yapıldı. `docker inspect` çıktısı bunu doğruladı.
 
-**DIR-868L analizi.** Web denetimi geçti (`web` ve `ping` `true`), `initializer` ve `nmap` 0 ile bitti. İlk deneme elle gönderilen SIGTERM ile durduruldu ve yaklaşık 2 saniyede 143 ile çıktı. İkinci denemede fuzzer, `RouterSubnetMask=d34d542` değeriyle `SetRouterLanSettings` isteği gönderdi. Firmware bu değeri kabul etti ve kendi adresini kaldırdı (`ip addr del 192.168.0.1/24`, ardından boş maskeyle `ip addr add 192.168.0.1/`). Konuk bundan sonra ARP dahil hiçbir isteğe yanıt vermedi. QEMU yaklaşık 38 dakika sonra elle sonlandırıldı. Koşu 2.296,6 saniyede 0 ile çıktı ve kalıntı bırakmadı. `steps` dosyasında `initializer` 0, `nmap` 0 ve `emulation 50` vardı, sonuç `partial` oldu. Fuzzer adımları bu nedenle DIR-868L üzerinde sonuna kadar doğrulanmadı. Eksik [açık bulgular listesindedir](REFACTORING_PLAN.md).
+**DIR-868L analizi.** Web denetimi geçti (`web` ve `ping` `true`), `initializer` ve `nmap` 0 ile bitti. İlk deneme elle gönderilen SIGTERM ile durduruldu ve yaklaşık 2 saniyede 143 ile çıktı. İkinci denemede fuzzer, `RouterSubnetMask=d34d542` değeriyle `SetRouterLanSettings` isteği gönderdi. Firmware bu değeri kabul etti ve kendi adresini kaldırdı (`ip addr del 192.168.0.1/24`, ardından boş maskeyle `ip addr add 192.168.0.1/`). Konuk bundan sonra ARP dahil hiçbir isteğe yanıt vermedi. QEMU yaklaşık 38 dakika sonra elle sonlandırıldı. Koşu 2.296,6 saniyede 0 ile çıktı ve kalıntı bırakmadı. `steps` dosyasında `initializer` 0, `nmap` 0 ve `emulation 50` vardı, sonuç `partial` oldu. Fuzzer adımları bu nedenle DIR-868L üzerinde sonuna kadar doğrulanmadı. (26 Aralık 2026'da analize, ağdan düşen konuğu fark edip `guest 50` yazan bir denetim eklendi. Bu koşu o denetimden öncedir.)
 
 **Kapsam sınırı.** Analizlerde gerçek Chrome'u, chromedriver yerine yerel bir taklit sürdü, çünkü gerçek chromedriver indirilecekti. Eksik `ip` dosyasında 60 ile çıkış ve başka bir ana makineye yönlendirmenin reddi yalnızca birim testleriyle sınandı. DIR-868L analizi Docker'da koşulmadı. `-d`, `-r` ve `-b` son kodla koşulmadı. İlk tablodaki debug koşusu dört küçük düzeltmeden öncedir. WSL'de ayrı bir `-c` koşusu son kodla tekrarlanmadı, ancak tam web denetimi `-a` koşularının içinde çalıştı. Panel tarayıcıda kullanılmadı. Yerel Linux Docker denenmedi.
 
@@ -67,7 +157,7 @@ Bu koşular `FIRMAE_DOCKER_DB_HOST` ayarını ölçer. Gerçek Docker Desktop ve
 | Yanlış parola | Son kod | 22,7 saniye sonra 1 ile çıktı ve nedeni bildirdi. Parola hiçbir günlükte görünmedi. |
 | Terminal kaçış dizileri gönderen sahte PostgreSQL sunucusu | Son kod | `-ec` 22,2 saniye sonra 1 ile çıktı. Çıktıda denetim karakteri yoktu. |
 | Terminalde `-er` | Son kod | Kabuk 8,6 saniyede açıldı. Konuğun web servisi 38,5. saniyede HTTP 200 döndürdü. Kabuktan çıkıldıktan 4,8 saniye sonra 0 ile bitti ve kalıntı bırakmadı. |
-| Terminalde `-er`, ayar verilmeden | Son kod | Kabuk açıldı ama emülasyon çalışmadı. Hata yalnızca `scratch/<firmware>.log` dosyasına yazıldı ve yardımcı 0 ile çıktı. Bu davranış değiştirilmedi ([bilinen sınırlar](README.md#bilinen-sınırlar)). |
+| Terminalde `-er`, ayar verilmeden | Son kod | Kabuk açıldı ama emülasyon çalışmadı. Hata yalnızca `scratch/<firmware>.log` dosyasına yazıldı ve yardımcı 0 ile çıktı. Bu davranış o gün değiştirilmedi. (26 Aralık 2026'dan beri kod kabuk kapatılınca bildirilir, [bilinen sınırlar](README.md#bilinen-sınırlar).) |
 | Tam birim paketi | Son kod | 3.227 test geçti, 6 test atlandı, başarısız test yok. Süre 401 saniye. |
 
 **Kapsam sınırı.** Ara sürümlerin satırları son kodla tekrarlanmadı. Bu ayarla şunlar denenmedi:

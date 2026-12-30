@@ -52,6 +52,13 @@ MAX_READ = 64 * 1024 * 1024
 # networks would only create unused TAP devices and ip.N files.
 MAX_NETWORKS = 4
 MAX_INTERFACES = 64     # parsed "interface with address" records, before filtering
+# distinct members per bridge: far more than the ports, VLANs and wireless networks
+# of a router (the captured logs have one), and only MAX_NETWORKS networks are used
+MAX_BRIDGE_MEMBERS = 64
+# init candidates tried, besides the last line of scratch/<IID>/init (FirmAE's own
+# preInit.sh). Same value and reason as in scripts/inferFile.sh, which writes the
+# list; here for the images built before it had a limit.
+MAX_INIT_CANDIDATES = 16
 MAX_FORWARD_PORTS = 32  # extra hostfwd rules besides 80/443 (user network)
 # inet_bind records kept by findPorts (distinct (proto, port) pairs). Only
 # MAX_FORWARD_PORTS of them are ever used; the cap keeps "[*] ports: ..." small.
@@ -481,11 +488,16 @@ def checkVariable(key):
 
 
 def stripTimestamps(data):
-    lines = data.split(b"\n")
-    # throw out the timestamps
+    """The lines of the log without the timestamps, one at a time: as a list, the
+    lines of a log of MAX_READ bytes took more than 1 GB."""
     prog = re.compile(rb"^\[[^\]]*\] firmadyne: ")
-    lines = [prog.sub(b"", l) for l in lines]
-    return lines
+    start = 0
+    while start <= len(data):
+        end = data.find(b"\n", start)
+        if end < 0:
+            end = len(data)
+        yield prog.sub(b"", data[start:end])
+        start = end + 1
 
 
 def findMacChanges(data, endianness):
@@ -628,61 +640,65 @@ def findNonLoInterfaces(data, endianness):
     return result
 
 
-def findIfacesForBridge(data, brif):
-    lines = stripTimestamps(data)
-    result = []
-    candidates = filter(
-        lambda l: l.startswith(b"br_dev_ioctl") or l.startswith(b"br_add_if"), lines
-    )
-    # re.escape: the name is data, not a pattern ("br(" used to raise re.error)
-    progs = [
-        re.compile(p % re.escape(brif.encode()))
-        for p in [
-            rb"^br_dev_ioctl\[[^\]]+\]: br:%s dev:(.*)",
-            rb"^br_add_if\[[^\]]+\]: br:%s dev:(.*)",
-        ]
-    ]
+# The names in the records are compared, not put into a pattern: one pass over
+# the log serves all bridges (all interfaces). A pass for each of them took time
+# quadratic in the length of the guest's log.
+BRIDGE_MEMBER_RE = re.compile(rb"^br_(?:dev_ioctl|add_if)\[[^\]]+\]: br:([^ ]+) dev:(.*)")
+VLAN_RE = re.compile(rb"^register_vlan_dev\[[^\]]+\]: dev:([^ ]+) vlan_id:([0-9]+)")
+
+
+def findIfacesForBridges(data, bridges):
+    """{bridge: [member, ...]} for the given names. Members in the order of the
+    log, each once, at most MAX_BRIDGE_MEMBERS per bridge."""
+    members = {brif: {} for brif in bridges}
     skipped = []
-    for c in candidates:
-        for p in progs:
-            g = p.match(c)
-            if g:
-                iface = g.group(1)
-                try:
-                    iface = iface.decode("utf-8")
-                except UnicodeDecodeError:
-                    skipped.append(c)
-                    continue
-                # we only add it if the interface is not the bridge itself
-                # there are images that call brctl addif br0 br0 (e.g., 5152)
-                if iface != brif:
-                    if not isIfname(iface.strip()):
-                        skipped.append(c)
-                        continue
-                    result.append(iface.strip())
+    full = {}
+    for l in stripTimestamps(data):
+        g = BRIDGE_MEMBER_RE.match(l)
+        brif = g.group(1).decode("latin-1") if g else None
+        if brif not in members:
+            continue
+        try:
+            iface = g.group(2).decode("utf-8")
+        except UnicodeDecodeError:
+            skipped.append(l)
+            continue
+        # we only add it if the interface is not the bridge itself
+        # there are images that call brctl addif br0 br0 (e.g., 5152)
+        if iface == brif:
+            continue
+        iface = iface.strip()
+        if not isIfname(iface):
+            skipped.append(l)
+        elif iface not in members[brif]:
+            if len(members[brif]) < MAX_BRIDGE_MEMBERS:
+                members[brif][iface] = True
+            else:
+                full[brif] = True
     _reportSkipped("bridge member", skipped)
-    return result
+    for brif in full:
+        print("[!] Warning: more than %d members of bridge %s; ignoring the rest"
+              % (MAX_BRIDGE_MEMBERS, brif))
+    return {brif: list(ifaces) for (brif, ifaces) in members.items()}
 
 
-def findVlanInfoForDev(data, dev):
-    lines = stripTimestamps(data)
-    results = []
-    candidates = filter(lambda l: l.startswith(b"register_vlan_dev"), lines)
-    prog = re.compile(
-        rb"register_vlan_dev\[[^\]]+\]: dev:%s vlan_id:([0-9]+)" % re.escape(dev.encode())
-    )
+def findVlanInfoForDevs(data, devs):
+    """{interface: [VLAN id, ...]} for the given names, in the order of the log."""
+    vlans = {dev: {} for dev in devs}
     skipped = []
-    for c in candidates:
-        g = prog.match(c)
-        if g:
-            vid = g.group(1)
-            # length check first: int() refuses very long decimal strings
-            if len(vid) > 4 or int(vid) > MAX_VLAN_ID:
-                skipped.append(c)
-                continue
-            results.append(int(vid))
+    for l in stripTimestamps(data):
+        g = VLAN_RE.match(l)
+        dev = g.group(1).decode("latin-1") if g else None
+        if dev not in vlans:
+            continue
+        vid = g.group(2)
+        # length check first: int() refuses very long decimal strings
+        if len(vid) > 4 or int(vid) > MAX_VLAN_ID:
+            skipped.append(l)
+            continue
+        vlans[dev][int(vid)] = True
     _reportSkipped("VLAN", skipped)
-    return results
+    return {dev: list(ids) for (dev, ids) in vlans.items()}
 
 
 def ifaceNo(dev):
@@ -946,11 +962,10 @@ def buildConfig(brif, iface, vlans, macs):
 
     # check whether there is a different mac set
     mac = None
-    d = dict(macs)
-    if br in d:
-        mac = d[br]
-    elif dev in d:
-        mac = d[dev]
+    if br in macs:
+        mac = macs[br]
+    elif dev in macs:
+        mac = macs[dev]
 
     vlan_id = None
     if len(vlans):
@@ -1279,26 +1294,30 @@ def getNetworkList(data, ifacesWithIps, macChanges):
     global debug
     networkList = []
     deviceHasBridge = False
+    macs = dict(macChanges)     # the last change of each interface
+    names = [iwi[0] for iwi in ifacesWithIps if iwi[0] != "lo"]
+    bridges = findIfacesForBridges(data, names)
+    vlanInfo = findVlanInfoForDevs(data, names + [dev for brifs in bridges.values() for dev in brifs])
     for iwi in ifacesWithIps:
         if iwi[0] == "lo":  # skip local network
             continue
         # find all interfaces that are bridged with that interface
-        brifs = findIfacesForBridge(data, iwi[0])
+        brifs = bridges[iwi[0]]
         if debug:
             print("brifs for %s %r" % (iwi[0], brifs))
         for dev in brifs:
             # find vlan_ids for all interfaces in the bridge
-            vlans = findVlanInfoForDev(data, dev)
+            vlans = vlanInfo[dev]
             # create a config for each tuple
-            config = buildConfig(iwi, dev, vlans, macChanges)
+            config = buildConfig(iwi, dev, vlans, macs)
             if config not in networkList:
                 networkList.append(config)
                 deviceHasBridge = True
 
         # if there is no bridge just add the interface
         if not brifs and not deviceHasBridge:
-            vlans = findVlanInfoForDev(data, iwi[0])
-            config = buildConfig(iwi, iwi[0], vlans, macChanges)
+            vlans = vlanInfo[iwi[0]]
+            config = buildConfig(iwi, iwi[0], vlans, macs)
             if config not in networkList:
                 networkList.append(config)
 
@@ -1590,6 +1609,17 @@ def readWebFlag(path):
         return False
 
 
+def limitInits(inits):
+    """The init candidates to try: the first MAX_INIT_CANDIDATES of the list and
+    its last line, FirmAE's own preInit.sh. Each one costs an emulation of
+    TIMEOUT seconds and a check, and the firmware decides how many there are."""
+    if len(inits) <= MAX_INIT_CANDIDATES + 1:
+        return inits
+    print("[!] Warning: %d init candidates; only the first %d and %r are tried"
+          % (len(inits), MAX_INIT_CANDIDATES, inits[-1]))
+    return inits[:MAX_INIT_CANDIDATES] + inits[-1:]
+
+
 def process(iid, arch, endianness, makeQemuCmd=False, outfile=None):
     success = False
 
@@ -1599,7 +1629,7 @@ def process(iid, arch, endianness, makeQemuCmd=False, outfile=None):
     # set again by inferNetwork() only if this run boots through the hwmock wrapper
     removeStateFile(SCRATCHDIR + "/" + str(iid) + "/" + HWMOCK_MARKER)
     with open(SCRATCHDIR + "/" + str(iid) + "/init") as f:
-        inits = f.read().split("\n")[:-1]
+        inits = limitInits(f.read().split("\n")[:-1])
     for init in inits:
         with open(SCRATCHDIR + "/" + str(iid) + "/current_init", "w") as out:
             out.write(init)
@@ -1631,8 +1661,9 @@ def process(iid, arch, endianness, makeQemuCmd=False, outfile=None):
             filterNetworkList = filterNetworkList[:MAX_NETWORKS]
 
         if filterNetworkList:
-            ips = [ip for (ip, dev, vlan, mac, brif) in filterNetworkList]
-            ips = set(ips)
+            # each address once, in the order of the list: it is the order in which
+            # the addresses are checked (a set gave another one in every run)
+            ips = list(dict.fromkeys(ip for (ip, dev, vlan, mac, brif) in filterNetworkList))
             with open(SCRATCHDIR + "/" + str(iid) + "/ip_num", "w") as out:
                 out.write(str(len(ips)))
 

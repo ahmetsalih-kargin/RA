@@ -4,7 +4,7 @@
 > *plandır*, yapılanın kaydı değildir); gerçek durum bu başlıktaki iki tabloda. Kod `refactor/hardening`
 > dalında HEAD `d9aaee7` (commit edilmiş, `origin/refactor/hardening`'e push edilmiş); bu belgedeki 2.10, 5.1 ve 4.2 satırları
 > ise çalışma ağacındaki **commit edilmemiş** değişikliklere dayanır.
-> O tarihteki birim test sayısı: **1076** (WSL Ubuntu 24.04, Python 3.12, root değil). 25 Aralık 2026'da son kodla **3.308** test geçti. Ayrıntılı kanıt: `TEST_REPORT.md`,
+> O tarihteki birim test sayısı: **1076** (WSL Ubuntu 24.04, Python 3.12, root değil). 30 Aralık 2026'da son kodla **4.079** test geçti. Ayrıntılı kanıt: `TEST_REPORT.md`,
 > değişiklikler: `CHANGELOG.md`.
 
 ## Adım bazında dürüst durum (kodla karşılaştırılarak)
@@ -219,39 +219,36 @@ Karar/onay bekleyenler (Faz 6.5 de ayrıca onay bekler). Grup 4'ten sonra **kala
 - `FIRMAE_DOCKER_DB_HOST` ayarının yerel Linux Docker Engine'de ve `-ed`/`.list` koşularında doğrulanması. (`-ea`, 25 Aralık 2026'da Docker Desktop'ta WNAP320 ile [doğrulandı](TEST_REPORT.md#son-kodun-sonuçları).)
 - PEP 668 (host `install.sh`): venv mi `--break-system-packages` mı kararı hâlâ açık (Docker imajında `PIP_BREAK_SYSTEM_PACKAGES=1` kullanıldı, tek kullanımlık imaj olduğu için).
 
-**Denetimde bulundu, giderilmedi (24-25 Aralık 2026).** Kritik ve yüksek öncelikli bulgular giderildi (SECURITY.md S34-S38). Aşağıdaki orta ve düşük öncelikli bulgular doğrulandı ama açıktır. Yanıt vermeyen konuk ve `gpg-agent` maddeleri denetimde değil, son testler sırasında bulundu.
+**Denetim listesi (24-26 Aralık 2026).** Kritik ve yüksek öncelikli bulgular 25 Aralık'ta giderildi (SECURITY.md S34-S38). O gün açık bırakılan orta ve düşük öncelikli bulguların durumu aşağıdadır. Değişikliklerin ayrıntısı [değişiklik geçmişinde](CHANGELOG.md), güvenlik bulguları SECURITY.md S39-S47'dedir. Yanıt vermeyen konuk ve `gpg-agent` maddeleri denetimde değil, 25 Aralık testleri sırasında bulundu.
 
-- Ağ ve emülasyon:
-  - Boot modunun gdb bağlantı noktası parolasızdır ve tüm arayüzlerde dinler.
-  - `check_network`, analiz dışındaki modlarda başka bir cihazın veya bir proxy'nin yanıtını kabul edebilir.
-  - Yalnızca eski TLS veya kendinden imzalı sertifika kullanan HTTPS cihazları algılanmaz.
-- Docker:
-  - `docker-helper.py`, emülasyon başarısız olduğunda veya işlem hattı öldüğünde de 0 ile çıkar. Panel bu koşuyu başarılı gösterir.
-  - Aynı dosya adıyla başlatılan iki Docker koşusu birbirini durdurur.
-  - Parantez veya boşluk içeren firmware adları geçersiz bir konteyner adı üretir.
-  - `-c` ve `-s` yalnızca FirmAE konteynerlerinde değil, çalışan tüm konteynerlerde komut çalıştırır.
-- İşlem hattı ve veritabanı:
-  - Çıkarım çalışanının bellek sınırı yoktur.
-  - Yeniden kullanılan bir veritabanı kimliği başka bir imajın sonucunu döndürebilir.
-  - Bir aşama durdurulurken gelen ikinci Ctrl-C düzgün ele alınmaz.
-  - Tek bir istisna dizin koşusunun tamamını durdurabilir.
-  - Seri log ayrıştırmasında karesel bir yol vardır (SECURITY.md S23).
-- NVRAM (`libnvram`):
-  - İkinci bir süreçteki `nvram_init` yeni bir tmpfs bağlar. Önceki değerler gizlenir ve eski bağlama kalır.
-  - İlk kullanımda bir yarış koşulu ve kilitlenme olasılığı vardır.
-  - `/` içeren anahtarlar için boş dize yerine `NULL` döner (bu çatal).
-  - Yerelde derlenmiş `binaries/local` içindeki armel ve mipseb kitaplıkları kaynaktan eskidir.
-- Analiz ve yardımcı betikler:
-  - Analiz yalnızca QEMU'nun kapandığını fark eder, konuğun yanıt vermeyi bıraktığını fark etmez. Fuzzer konuğun ağ ayarını bozabilir ([DIR-868L'de görüldü](TEST_REPORT.md#son-kodun-sonuçları)). Fuzzer bundan sonra da istek gönderir ve her istek yaklaşık 3 saniye sonra başarısız olur. İsteklerin çoğu cihaza ulaşmasa da adımlar büyük olasılıkla 0 olarak kaydedilir. Bu bir tahmindir, sonuna kadar gözlenmedi.
-  - Fuzzer, komut enjeksiyonu bulgularını `bof` altında bildirir, sunucu yokken `ok` yazar. HNAP girişinden sonraki istekler boş bir anahtarla imzalanır, çünkü girişte hesaplanan anahtar saklanmaz (`analyses/fuzzer/login.py`).
-  - `nmap.sh` eski bir raporu yeni sonuç gibi iletebilir.
-  - `util/collect_result.py`, `scratch/.locks` dizininde hata verir.
-  - `util/compare.py` bir sembolik bağ üzerinden yazabilir.
-- Panel:
-  - Panelde kimlik doğrulama yoktur. Aynı makinedeki diğer yerel kullanıcılar da erişebilir.
-  - Geçersiz Unicode içeren bir ad, firmware listesinin yüklenmesini engeller.
-- Testler:
+- **Giderildi (26 Aralık 2026):**
+  - Ağ ve emülasyon: Boot modunun gdb portu yalnızca `127.0.0.1` adresinde dinler. Web denetimi başka bir cihazın veya bir proxy'nin yanıtını kabul etmez. Eski TLS sürümü veya kendinden imzalı sertifika kullanan HTTPS cihazları algılanır.
+  - Docker: `docker-helper.py` işlem hattının çıkış kodunu iletir. Aynı adlı iki koşu birbirini durdurmaz. Parantez ve boşluk içeren adlar çalışır. `-c` ve `-s` yalnızca FirmAE'nin konteynerlerinde komut çalıştırır. Ctrl-C, SIGTERM veya SIGHUP alan dizin ve `.list` koşuları da konteynerlerini kaldırır. Temizlik sırasında gelen Ctrl-C temizliği yarıda kesmez. Veritabanı sorguları 15 saniyede bağlanamazsa hata verir. (Son düzeltmeler 30 Aralık 2026.)
+  - İşlem hattı: Çıkarım çalışanının süreç başına bellek sınırı vardır. Yeniden kullanılan bir kimliğin eski çıktıları kenara alınır (işaretsiz eski çıktılar için sınır aşağıda). İkinci Ctrl-C temizliği yarıda kesmez. Tek bir istisna dizin koşusunu durdurmaz. Seri log ayrıştırmasındaki karesel yol kaldırıldı (S23).
+  - NVRAM kaynağı: `nvram_init` tmpfs'i ve varsayılan değerleri yalnızca bir kez, kilit altında yükler. Kilit sinyale karşı korunur. `/` içeren anahtarlar okunurken boş dize döner.
+  - Analiz: Konuk ağdan düşerse analiz durdurulur ve `guest 50` yazılır. Fuzzer `bof` için ayrı bir denetim kullanır ve `ok` yalnızca 200 yanıtında yazılır. Hesaplanan HNAP anahtarı yalnızca başarılı girişten sonra kullanılır. `nmap.sh` eski raporları önce siler. `util/collect_result.py` yalnızca imaj dizinlerini okur. `util/compare.py` bağ izlemeden yazar.
+  - Panel: Panel yalnızca terminaldeki bağlantıyla açılır. Geçersiz Unicode içeren adlar listede gösterilir.
+- **Açık:**
+  - `binaries/local` içindeki kitaplıklar henüz yeniden derlenmedi. Geliştirme kopyasındakiler 23 Aralık 2026 tarihlidir ve yukarıdaki NVRAM düzeltmelerini içermez. İndirilen sürümlerden önce kullanıldıkları için `make -C sources/libnvram guest` ile yeniden derlenmeleri, ardından imajların yeniden oluşturulması gerekir. Yeni kitaplıklar 26 Aralık'ta yalnızca bir test kopyasında derlendi ve denendi.
+  - Bu sürümden önceki işaretsiz çıktılar, aynı adlı başka bir firmware'e ait olsa da ayırt edilemez.
+  - Kenara alınan `.replaced-…` çıktıları kendiliğinden silinmez ve diski doldurabilir.
+  - Aynı tarayıcıdaki başka bir yerel web uygulaması panel oturumunu kapatabilir (SECURITY.md S39).
+  - Panelden debug kullanılabilir bir konsol açmaz.
+  - Terminaldeki `-d` konsolu DIR-868L (`armel`) üzerinde komutlara yanıt vermez.
+  - Bu turun değişiklikleriyle Docker'da `-er`, `-ed`, sonuna kadar süren bir dizin veya `.list` koşusu, paneldeki Docker işleri ve WNAP320 ile DIR-868L dışındaki firmware'ler denenmedi. `.list` koşusu yalnızca başlatılıp durduruldu. `-ec` ve `-ea` koşuları 26 Aralık'ta iki firmware ile [yapıldı](TEST_REPORT.md#26-aralık-2026--orta-ve-düşük-öncelikli-bulgular).
+  - Fuzzer: `dlink_asp` türündeki başarısız bir giriş fark edilmez.
+  - Fuzzer: Yaklaşık dokuz veya daha çok açık port varsa son port denetimleri konuk sınırını aşabilir. Analiz o zaman fuzzer kendisi bitmeden `guest 50` ile durdurulur.
+  - Kesilen bir `-a` koşusundan sonra önceki koşunun `fuzzer_log_*` dosyaları kalabilir. Hangi adımların çalıştığını `steps` gösterir.
+  - İşlem hattı, `run_mode.sh`, `analyses_all.sh` ve fuzzer veritabanı parolasını ortamlarında taşır (SECURITY.md S45).
+  - `docker-helper.py` içindeki `docker run` komutunun süre sınırı yoktur ve bu sırada sinyaller bekletilir. Docker yanıt vermezse yardımcı yalnızca SIGKILL ile kapatılabilir.
+  - `scripts/util.py` içindeki `check_connection()` için bağlantı süresi sınırı yoktur. Sorgulardaki 15 saniyelik sınır yalnızca bağlanmayı kapsar, yanıtsız kalan bir sorguyu kapsamaz.
+  - LAN adresini doğrudan `eth0` üzerine kuran bir firmware'de konuktaki `scripts/network.sh` köprüyü süresiz bekler.
+  - `FIRMAE_NVRAM=true` iken `nvram_default_get`, eksik bir anahtar için verilen varsayılan değeri uygulamaz. Eksik anahtar boş dize olarak okunduğu için var sayılır.
+  - `sources/scraper` bir dosyayı yinelenen sayıp silmeden önce kayıtlı kopyanın durduğunu denetlemez.
+  - `install.sh` bazı `pip` hatalarını yok sayar.
   - `tests/unit/test_install_scripts.py::test_chrome_rejects_other_signing_keys_before_install` geride bir `gpg-agent` süreci bırakır. Düşük önceliklidir ve yalnızca testi etkiler.
+  - `test_pipeline_owner.py` ve `test_analysis_step_limit.py` içindeki bir test, hazırlık kodları nedeniyle root ile başarısız olur. Normal kullanıcıyla geçerler. Başka testler de root ile başarısız olur ([test raporu](TEST_REPORT.md#26-aralık-2026--orta-ve-düşük-öncelikli-bulgular)).
+  - `test_initializer_sandbox.py::test_no_profile_dir_no_user_data_dir` root ile başarısız olur, çünkü test başka bir kullanıcıya geçmez. Kod Chrome'u root ile başlatmayı doğru biçimde reddeder.
 
 **Karara bağlananlar (grup 4):** hash'ler dolduruldu ve varsayılan `strict`; Python ≥ 3.10; Docker tabanı `ubuntu:24.04`; `--privileged` yerine daraltılmış mod (önce varsayılan, sonra tek seçenek).
 

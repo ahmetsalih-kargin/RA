@@ -2,7 +2,9 @@
 
 BUSYBOX=/firmadyne/busybox
 BINARY=`${BUSYBOX} cat /firmadyne/service`
-BINARY_NAME=`${BUSYBOX} basename ${BINARY}`
+# not basename: BINARY may have arguments. Without a name the loop below would
+# start the service again and again.
+BINARY_NAME=`${BUSYBOX} cat /firmadyne/service_name`
 
 if (${FIRMAE_ETC}); then
   ${BUSYBOX} sleep 120

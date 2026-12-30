@@ -24,6 +24,10 @@ fi
 WORK_DIR=`get_scratch ${IID}`
 LOG_DIR="${WORK_DIR}/analysis_log"
 
+# The report of an earlier scan must never pass for this one's, however this
+# script ends: fuzzer.py takes the ports from it.
+rm -f "${WORK_DIR}"/nmap-basic-tcp.{xml,nmap,gnmap,txt} "${LOG_DIR}/nmap_log.txt"
+
 #Nmap options to use for scanning:
 NMAP_OPTS="-v -n -sSV"
 
@@ -57,6 +61,11 @@ echo "[+] Found IP: ${TARGET_IP}"
 
 mkdir -p "${LOG_DIR}"
 sudo nmap ${NMAP_OPTS} "${TARGET_IP}" -oA "${WORK_DIR}/nmap-basic-tcp" | tee "${WORK_DIR}/nmap-basic-tcp.txt" 2>&1
+NMAP_STATUS=${PIPESTATUS[0]}
+if [ "${NMAP_STATUS}" -ne 0 ]; then
+    echo "[-] nmap failed with status ${NMAP_STATUS}; its report may be incomplete and is not used"
+    exit "${NMAP_STATUS}"
+fi
 
 # fuzzer.py reads the XML report from analysis_log/nmap_log.txt
 if [ -f "${WORK_DIR}/nmap-basic-tcp.xml" ]; then

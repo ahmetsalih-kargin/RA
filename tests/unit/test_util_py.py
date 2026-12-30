@@ -1,6 +1,7 @@
 """scripts/util.py: 'no record' (empty, exit 0) vs database error (stderr, exit 1)."""
 
 import hashlib
+import socket
 
 import pytest
 
@@ -77,6 +78,94 @@ def test_get_brand(monkeypatch, fw):
     patch(monkeypatch, db)
     assert util.get_brand(fw, "h") == "netgear"
     assert db.log[0][1] == (MD5_ABC,)
+
+
+class ExtractionDB(DB):
+    """For `with closing(connection) as db, db, db.cursor() as cur`."""
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def cursor(self):
+        cur = Cur(self)
+        cur.rowcount = 1
+        type(cur).__enter__ = lambda c: c
+        type(cur).__exit__ = lambda c, *exc: False
+        return cur
+
+
+@pytest.mark.linux
+def test_register_image_with_a_name_that_is_not_utf8(monkeypatch, tmp_path):
+    import os
+    path = os.path.join(os.fsencode(tmp_path), b"a\xff\xc3\xbc.bin")
+    with open(path, "wb") as f:
+        f.write(b"abc")
+    db = ExtractionDB(row=(7,))
+    patch(monkeypatch, db)
+    assert util.register_image(os.fsdecode(path), "br\udcfe", "h") == "7"
+    given = [p for _, params in db.log for p in params or ()]
+    assert "a\\xff\u00fc.bin" in given and "br\\xfe" in given
+    for value in given:
+        value.encode("utf-8")                    # else psycopg2 raises UnicodeEncodeError
+
+
+def test_register_image_of_a_file_that_has_changed(monkeypatch, fw):
+    db = ExtractionDB(row=(7,))
+    patch(monkeypatch, db)
+    assert util.register_image(fw, "b", "h", digest=MD5_ABC) == "7"
+    del db.log[:]
+    with pytest.raises(ValueError, match="changed meanwhile"):
+        util.register_image(fw, "b", "h", digest="0" * 32)
+    assert db.log == []
+
+
+def test_image_filename(monkeypatch):
+    for row, answer in ((("a.zip",), "a.zip"), (None, None)):
+        db = DB(row=row)
+        patch(monkeypatch, db)
+        assert util.image_filename("7", "h") == answer
+        assert db.log[0][1] == ("7",) and db.closed
+
+
+def test_rootfs_extracted(monkeypatch):
+    for row, answer in (((True,), True), ((False,), False), ((None,), False), (None, False)):
+        db = DB(row=row)
+        patch(monkeypatch, db)
+        assert util.rootfs_extracted("7", "h") is answer
+        assert db.log[0][1] == ("7",) and db.closed
+
+
+def test_database_error_text_is_printable(monkeypatch, fw, capsys):
+    def boom(**kw):
+        raise psycopg2.OperationalError("FATAL: \x1b]0;PWNED\x07\n\tno")
+    monkeypatch.setattr(util.psycopg2, "connect", boom)
+    assert util.main(["util.py", "get_iid", fw, "h"]) == 1
+    assert capsys.readouterr() == ("", "util.py: get_iid failed: FATAL: ?]0;PWNED? no\n")
+
+
+def test_lookups_give_up_on_a_port_that_never_answers(monkeypatch, fw, capsys):
+    """Like any other database error; before, they (and Ctrl-C) waited for ever."""
+    real, limits = util.psycopg2.connect, []
+
+    def connect(**kw):
+        limits.append(kw["connect_timeout"])
+        return real(**dict(kw, connect_timeout=2))       # libpq's minimum
+    with socket.create_server(("127.0.0.1", 0)) as mute:
+        monkeypatch.setenv("FIRMAE_DB_PORT", str(mute.getsockname()[1]))
+        monkeypatch.setattr(util.psycopg2, "connect", connect)
+        assert util.main(["util.py", "get_iid", fw, "127.0.0.1"]) == 1
+    cap = capsys.readouterr()
+    assert cap.out == "" and "get_iid failed" in cap.err and "timeout expired" in cap.err
+
+    def record(**kw):
+        limits.append(kw["connect_timeout"])
+        return DB()
+    monkeypatch.setattr(util.psycopg2, "connect", record)
+    for lookup, what in ((util.get_brand, fw), (util.image_filename, "7"), (util.rootfs_extracted, "7")):
+        lookup(what, "h")
+    assert limits == [15] * 4
 
 
 def test_check_connection(monkeypatch):

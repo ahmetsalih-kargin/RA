@@ -7,6 +7,10 @@ so in their docstring and in REFACTORING_PLAN.md; when a later phase fixes
 the bug, the test is updated in the same commit.
 """
 
+import importlib.util
+import os
+import random
+
 import pytest
 
 from scripts import makeNetwork as mn
@@ -86,7 +90,9 @@ def test_real_log_ports(name, read_fixture):
 # --------------------------------------------------------------------------
 
 def test_strip_timestamps_removes_prefix():
-    assert mn.stripTimestamps(log("abc", "def")) == [b"abc", b"def", b""]
+    assert list(mn.stripTimestamps(log("abc", "def"))) == [b"abc", b"def", b""]
+    for data in (b"", b"\n", b"abc", b"\n\nabc\r\n[ 1.0] other: x\n"):
+        assert list(mn.stripTimestamps(data)) == data.split(b"\n")
 
 
 def test_find_ports_legacy_format_and_dedup_by_proto_and_port():
@@ -137,7 +143,7 @@ def test_ifaces_for_bridge_excludes_bridge_itself():
         "br_dev_ioctl[PID: 1 (brctl)]: br:br0 dev:eth1",
         "br_add_if[PID: 1 (brctl)]: br:br1 dev:eth2",
     )
-    assert mn.findIfacesForBridge(data, "br0") == ["eth0", "eth1"]
+    assert mn.findIfacesForBridges(data, ["br0", "br7"]) == {"br0": ["eth0", "eth1"], "br7": []}
 
 
 def test_vlan_info_for_dev():
@@ -145,8 +151,48 @@ def test_vlan_info_for_dev():
         "register_vlan_dev[PID: 1 (vconfig)]: dev:eth0.1 vlan_id:1",
         "register_vlan_dev[PID: 1 (vconfig)]: dev:eth0.2 vlan_id:2",
     )
-    assert mn.findVlanInfoForDev(data, "eth0.2") == [2]
-    assert mn.findVlanInfoForDev(data, "eth9") == []
+    assert mn.findVlanInfoForDevs(data, ["eth0.2", "eth9"]) == {"eth0.2": [2], "eth9": []}
+
+
+# --------------------------------------------------------------------------
+# getNetworkList() reads the bridge and VLAN records of the log once for all
+# interfaces; the frozen old version read it again for each of them.
+# --------------------------------------------------------------------------
+
+def _legacy():
+    path = os.path.join(os.path.dirname(__file__), "..", "fixtures", "legacy", "makeNetwork_38d1bb0.py")
+    spec = importlib.util.spec_from_file_location("legacy_makeNetwork_parse", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _random_log(rnd):
+    bridges = ["br0", "br1", "br-lan", "guest-lan1"]
+    ports = ["eth%d" % i for i in range(4)] + ["eth0.1", "eth0.2", "eth1.100", "ra0", "wlan0", "vlan1"]
+    dev = lambda: rnd.choice(bridges + ports + ["lo"])
+    make = [lambda: "br_add_if[PID: %d (brctl)]: br:%s dev:%s" % (rnd.randrange(999), rnd.choice(bridges), dev()),
+            lambda: "br_dev_ioctl[PID: 7 (br ctl)]: br:%s dev:%s" % (rnd.choice(bridges), dev()),
+            lambda: "register_vlan_dev[PID: 9 (vconfig)]: dev:%s vlan_id:%d" % (dev(), rnd.randrange(4095)),
+            lambda: "ioctl_SIOCSIFHWADDR[PID: 1 (ifconfig)]: dev:%s mac:0x%x 0x%x"
+                    % (dev(), rnd.randrange(1 << 16), rnd.randrange(1 << 32)),
+            lambda: "__inet_insert_ifa[PID: 1 (ip)]: device:%s ifa:0x%x" % (dev(), rnd.randrange(1, 60) << 24 | 0xa8c0),
+            lambda: "sys_mount[PID: 1 (br0)]: br:br0 dev:eth3 vlan_id:7"]
+    return log(*[rnd.choice(make)() for _ in range(rnd.randrange(40))])
+
+
+@pytest.mark.parametrize("net", ["true", "false"])
+def test_network_list_is_the_one_of_the_old_parser(net, firmae_env, capsys):
+    firmae_env(net=net)
+    old, bridged, vlans = _legacy(), 0, 0
+    for seed in range(400):
+        data, end = _random_log(random.Random(seed)), "el"
+        ifaces, macs = mn.findNonLoInterfaces(data, end), mn.findMacChanges(data, end)
+        netlist = mn.getNetworkList(data, ifaces, macs)
+        assert netlist == old.getNetworkList(data, ifaces, macs), seed
+        bridged += any(n[1] != n[4] for n in netlist)
+        vlans += any(n[2] is not None for n in netlist)
+    assert bridged > 100 and vlans > 100          # the logs do exercise it
 
 
 # --------------------------------------------------------------------------

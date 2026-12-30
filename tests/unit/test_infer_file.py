@@ -72,6 +72,7 @@ class Firmware:
                            + _chroot(self.tools, self.root) + ["/bash-static", "/inferFile.sh"],
                            env=dict(ENV, **env), stdin=subprocess.DEVNULL, capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
+        self.output = r.stdout
         lines = (self.root / "firmadyne/init").read_bytes().decode("utf-8", "surrogateescape").split("\n")
         assert lines[-2:] == [LAST, ""]
         return lines[:-2]
@@ -166,6 +167,30 @@ def test_normal_firmware_gives_the_same_candidates_in_the_same_order(firmware):
     found = [f for f in firmware.found() if f not in ("/etc/preinit", "/lib/preinit")]
     assert sorted(found) == ["/etc/init.d/rcS", "/opt/fw_1.0-r2,b@x+y/preinitMT", "/usr/etc/rcS"]
     assert firmware.infer() == ["/etc/preinit", "/sbin/init", "/init"] + found
+
+
+def test_the_number_of_candidates_is_limited(firmware, repo_root):
+    """Each candidate is emulated for minutes: 5000 files named rcS meant weeks."""
+    from scripts import makeNetwork
+    limit = makeNetwork.MAX_INIT_CANDIDATES
+    assert "\nMAX_CANDIDATES=%d\n" % limit in (repo_root / "scripts/inferFile.sh").read_text()
+    firmware.file("kernelInit", "init=/etc/preinit\n")
+    firmware.file("etc/preinit")
+    firmware.file("init")
+    for i in range(limit - 2):
+        firmware.file("d%d/rcS" % i)
+    first = ["/etc/preinit", "/init"]
+    found = [f for f in firmware.found() if f not in first]
+    assert firmware.infer() == first + found and len(found) == limit - 2
+    assert "Warning" not in firmware.output
+    for i in range(300):
+        firmware.file("e%d/rcS" % i)
+        firmware.link("e%d/preinit" % i, "/nowhere")
+    os.unlink(str(firmware.root / "firmadyne/init"))
+    # the first ones, in the usual order; a link to nothing takes no place
+    found = [f for f in firmware.found() if f.endswith("/rcS")]
+    assert firmware.infer() == first + found[:limit - 2]
+    assert "more than %d init candidates; the rest is ignored" % limit in firmware.output
 
 
 def test_missing_program_is_linked_to_the_binary_that_names_it(firmware):

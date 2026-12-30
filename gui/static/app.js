@@ -2,8 +2,38 @@
 (function () {
   "use strict";
 
-  const CSRF_TOKEN =
-    document.querySelector('meta[name="firmae-csrf"]')?.getAttribute("content") || "";
+  // Every request needs this key. The sign-in page hands it over behind the "#", which
+  // browsers do not send. It is kept in the storage, which belongs to this port alone:
+  // cookies go to the pages of all ports of 127.0.0.1, so the panel does not trust them.
+  const KEY_NAME = "firmae_gui_key";
+  // Any use of localStorage throws when the browser blocks site data: then this tab
+  // remembers by itself, until it is reloaded.
+  const memory = {};
+  const storage = {
+    get(name) {
+      try {
+        return localStorage.getItem(name);
+      } catch (_) {
+        return memory[name] ?? null;
+      }
+    },
+    set(name, value) {
+      try {
+        localStorage.setItem(name, value);
+      } catch (_) {
+        memory[name] = value;
+      }
+    },
+    remove(name) {
+      try {
+        localStorage.removeItem(name);
+      } catch (_) {
+        delete memory[name];
+      }
+    },
+  };
+  const handedKey = /^#key=([\w-]+)$/.exec(window.location.hash)?.[1];
+  const apiKey = handedKey || storage.get(KEY_NAME) || "";
 
   // ------------------------------------------------------------------ i18n
   const I18N = {
@@ -185,7 +215,14 @@
       "toast.deleted": "Firmware silindi: ",
       "toast.copied": "Konsol çıktısı panoya kopyalandı",
       "toast.jobStarted": "İşlem başlatıldı",
-      "toast.jobStopped": "Durdurma sinyali gönderildi",
+      "toast.jobStopped": "Durdurma sinyali gönderildi, iş temizliğini yapıyor",
+      "toast.dockerStopping": "Konteyner kapatılıyor. Temizlik bir dakika sürebilir.",
+      "notice.login": "Oturum açık değil. Terminalde yazan bağlantıyı aç; panel yeniden başlatıldıysa yenisi geçerlidir. Sonra bu sayfayı kapat veya yenile.",
+      "notice.reload": "Bu sayfa panelin önceki çalışmasından kalma. Devam etmek için sayfayı yenile.",
+      "notice.down": "Panele ulaşılamıyor. Terminalde hâlâ çalışıyor mu? Yeniden başlattıysan orada yazan yeni bağlantıyı aç.",
+      "notice.reloadBtn": "Sayfayı Yenile",
+      "console.jobGone": "Panel bu işi tanımıyor (panel yeniden başlatılmış olabilir).",
+      "console.stopping": "Durduruluyor...",
       "confirm.deleteFw": "Bu firmware dosyasını silmek istediğinize emin misiniz?",
       "env.platform": "İşletim Sistemi / Çalışma Ortamı",
       "env.privilege": "Yetki (Root / WSL)",
@@ -374,7 +411,14 @@
       "toast.deleted": "Firmware deleted: ",
       "toast.copied": "Console output copied to clipboard",
       "toast.jobStarted": "Job started",
-      "toast.jobStopped": "Stop signal sent",
+      "toast.jobStopped": "Stop signal sent, the job is cleaning up",
+      "toast.dockerStopping": "Shutting the container down. The cleanup can take a minute.",
+      "notice.login": "Not signed in. Open the link shown in the terminal; if the panel was restarted, only the new one works. Then close or reload this page.",
+      "notice.reload": "This page is from an earlier start of the panel. Reload it to go on.",
+      "notice.down": "The panel does not answer. Is it still running in the terminal? If you restarted it, open the new link shown there.",
+      "notice.reloadBtn": "Reload Page",
+      "console.jobGone": "The panel does not know this job (it may have been restarted).",
+      "console.stopping": "Stopping...",
       "confirm.deleteFw": "Are you sure you want to delete this firmware file?",
       "env.platform": "OS / Runtime",
       "env.privilege": "Privilege (Root / WSL)",
@@ -389,7 +433,7 @@
 
   // ------------------------------------------------------------------ state
   const state = {
-    lang: localStorage.getItem("firmae_gui_lang") || "tr",
+    lang: storage.get("firmae_gui_lang") || "tr",
     activeTab: "dashboard",
     status: null,
     firmwares: [],
@@ -402,7 +446,12 @@
     activeJobId: null,
     activeJob: null,
     consoleLines: [],
+    newLines: [], // received, not shown yet
+    lastSeq: 0, // number of the last line received
     sse: null,
+    notice: "",
+    brandByUser: false, // typed or picked, not guessed from the folder
+    cfgTimeouts: null, // the fields' values for each state of FIRMAE_ETC
     inspectedItem: null,
     activeLogContent: "",
     activeLogName: "",
@@ -425,6 +474,8 @@
     });
     const navKey = `nav.${state.activeTab}`;
     document.getElementById("pageTitle").textContent = t(navKey);
+    showNotice(state.notice);
+    if (state.activeJob) updateConsoleHeader(state.activeJob);
     updateModeHint();
     updateRunnerHint();
     if (state.status) {
@@ -443,6 +494,18 @@
     div.textContent = msg;
     stack.appendChild(div);
     setTimeout(() => div.remove(), 3800);
+  }
+
+  // A lasting message at the top: "login", "reload", "down" or "" for none
+  function showNotice(kind) {
+    state.notice = kind;
+    document.getElementById("panelNotice").classList.toggle("hidden", !kind);
+    if (kind) document.getElementById("panelNoticeText").textContent = t(`notice.${kind}`);
+  }
+
+  // The notice already says what an error with `notice` is about
+  function reportError(e) {
+    if (!e.notice) toast(e.message, "err");
   }
 
   function formatBytes(n) {
@@ -476,26 +539,51 @@
   }
 
   async function api(path, options = {}) {
-    const headers = Object.assign({}, options.headers || {});
+    const headers = Object.assign({ "X-FirmAE-Token": apiKey }, options.headers || {});
     const method = (options.method || "GET").toUpperCase();
     if (method !== "GET" && method !== "HEAD") {
-      headers["X-FirmAE-Token"] = CSRF_TOKEN;
       if (options.body && typeof options.body === "object" && !(options.body instanceof Blob)) {
         headers["Content-Type"] = "application/json";
         options.body = JSON.stringify(options.body);
       }
     }
-    const res = await fetch(path, Object.assign({}, options, { headers }));
+    let res;
+    try {
+      res = await fetch(path, Object.assign({}, options, { headers }));
+    } catch (e) {
+      e.notice = "down";
+      showNotice("down");
+      throw e;
+    }
     let data = {};
     try {
       data = await res.json();
     } catch (_) {
       data = {};
     }
-    if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
-    }
+    checkAnswer(res.status, data);
     return data;
+  }
+
+  // Throws for an error. data.reason "login": the panel does not accept our key (or none)
+  function checkAnswer(status, data) {
+    const accepted = status >= 200 && status < 300;
+    const kept = storage.get(KEY_NAME);
+    if (window.location.hash) window.history.replaceState(null, "", "/");
+    if (data.reason === "login") {
+      if (kept === apiKey) storage.remove(KEY_NAME);
+      // another tab has signed in since the panel's restart: its key is there for us too
+      showNotice(kept && kept !== apiKey ? "reload" : "login");
+    } else {
+      // Only now: any page can open this one with a made-up key, which must not replace ours
+      if (accepted && handedKey && kept !== handedKey) storage.set(KEY_NAME, handedKey);
+      if (state.notice) showNotice("");
+    }
+    if (accepted) return;
+    const error = new Error(data.error || `HTTP ${status}`);
+    error.status = status;
+    error.notice = data.reason;
+    throw error;
   }
 
   function hwStatusPillClass(st) {
@@ -598,7 +686,7 @@
       renderGuideReadiness();
       renderDocker(data.docker);
     } catch (e) {
-      toast(e.message, "err");
+      reportError(e);
     }
   }
 
@@ -609,7 +697,7 @@
       state.hwmockConfigs = data.hwmock_configs || [];
       renderFirmwareSelect();
     } catch (e) {
-      toast(e.message, "err");
+      reportError(e);
     }
   }
 
@@ -621,7 +709,7 @@
       renderEmulationsTable();
       renderDashboardScratch();
     } catch (e) {
-      toast(e.message, "err");
+      reportError(e);
     }
   }
 
@@ -630,7 +718,7 @@
       state.hwreport = await api("/api/hwreport");
       renderHwReport();
     } catch (e) {
-      toast(e.message, "err");
+      reportError(e);
     }
   }
 
@@ -639,7 +727,7 @@
       const data = await api("/api/docker");
       renderDocker(data.docker);
     } catch (e) {
-      toast(e.message, "err");
+      reportError(e);
     }
   }
 
@@ -653,12 +741,30 @@
       document.getElementById("cfgNvram").checked = Boolean(cfg.FIRMAE_NVRAM);
       document.getElementById("cfgKernel").checked = Boolean(cfg.FIRMAE_KERNEL);
       document.getElementById("cfgEtc").checked = Boolean(cfg.FIRMAE_ETC);
-      document.getElementById("cfgTimeout").value = cfg.TIMEOUT;
-      document.getElementById("cfgCheckTimeout").value = cfg.CHECK_TIMEOUT;
+      state.cfgTimeouts = {
+        true: [cfg.TIMEOUT_ETC_TRUE, cfg.CHECK_TIMEOUT_ETC_TRUE],
+        false: [cfg.TIMEOUT_ETC_FALSE, cfg.CHECK_TIMEOUT_ETC_FALSE],
+      };
+      showCfgTimeouts();
       document.getElementById("cfgPsqlIp").value = cfg.PSQL_IP || "127.0.0.1";
     } catch (e) {
-      toast(e.message, "err");
+      reportError(e);
     }
+  }
+
+  // firmae.config has a pair of timeouts for each state of FIRMAE_ETC
+  function showCfgTimeouts() {
+    const values = state.cfgTimeouts?.[document.getElementById("cfgEtc").checked];
+    if (!values) return;
+    document.getElementById("cfgTimeout").value = values[0];
+    document.getElementById("cfgCheckTimeout").value = values[1];
+  }
+
+  function keepCfgTimeouts(etc) {
+    if (!state.cfgTimeouts) return;
+    state.cfgTimeouts[etc] = ["cfgTimeout", "cfgCheckTimeout"].map((id) =>
+      parseInt(document.getElementById(id).value, 10)
+    );
   }
 
   async function loadJobs() {
@@ -668,7 +774,7 @@
       renderJobSelector();
       renderDashboardJobs();
     } catch (e) {
-      toast(e.message, "err");
+      reportError(e);
     }
   }
 
@@ -891,12 +997,14 @@
         sel.appendChild(
           el("option", {
             value: fw.path,
-            text: `${fw.path} (${formatBytes(fw.size)})`,
+            text: `${fw.display || fw.path} (${formatBytes(fw.size)})`,
           })
         );
       });
       if (prev && state.firmwares.some((f) => f.path === prev)) {
         sel.value = prev;
+      } else {
+        guessBrand();
       }
     }
 
@@ -906,6 +1014,16 @@
     state.hwmockConfigs.forEach((c) => {
       confSel.appendChild(el("option", { value: c, text: c }));
     });
+  }
+
+  // For a newly selected firmware: its folder is the brand. Without one, a brand that the
+  // user entered stays, but not the one of another firmware's folder.
+  function guessBrand() {
+    const path = document.getElementById("firmwareSelect").value;
+    const fw = state.firmwares.find((f) => f.path === path);
+    if (!fw) return;
+    if (fw.guessed_brand) state.brandByUser = false;
+    if (!state.brandByUser) document.getElementById("brandInput").value = fw.guessed_brand || "auto";
   }
 
   function updateModeHint() {
@@ -970,7 +1088,7 @@
     await new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", "/api/firmwares/upload");
-      xhr.setRequestHeader("X-FirmAE-Token", CSRF_TOKEN);
+      xhr.setRequestHeader("X-FirmAE-Token", apiKey);
       xhr.setRequestHeader("X-Firmware-Filename", encodeURIComponent(file.name));
       if (brand && brand !== "auto") {
         xhr.setRequestHeader("X-Firmware-Brand", brand);
@@ -985,11 +1103,8 @@
       xhr.onload = () => {
         try {
           const data = JSON.parse(xhr.responseText || "{}");
-          if (xhr.status >= 200 && xhr.status < 300) {
-            resolve(data);
-          } else {
-            reject(new Error(data.error || `Upload failed (${xhr.status})`));
-          }
+          checkAnswer(xhr.status, data);
+          resolve(data);
         } catch (err) {
           reject(err);
         }
@@ -1001,11 +1116,10 @@
         toast(t("toast.uploaded") + res.path, "ok");
         await loadFirmwares();
         document.getElementById("firmwareSelect").value = res.path;
+        guessBrand();
         loadStatus();
       })
-      .catch((err) => {
-        toast(err.message, "err");
-      })
+      .catch(reportError)
       .finally(() => {
         setTimeout(() => wrap.classList.add("hidden"), 700);
       });
@@ -1058,10 +1172,13 @@
       failed: "pill-rose",
       stopped: "pill-amber",
     }[job.status] || "pill-muted";
+    const stopping = job.status === "running" && Boolean(job.stopping);
     pill.className = `pill ${statusCls}`;
-    pill.textContent = t(`console.${job.status}`) || job.status;
+    pill.textContent = stopping ? t("console.stopping") : t(`console.${job.status}`) || job.status;
 
     stopBtn.classList.toggle("hidden", job.status !== "running");
+    stopBtn.disabled = stopping;
+    stopBtn.textContent = stopping ? t("console.stopping") : t("console.stop");
     if (job.iid) {
       iidBtn.classList.remove("hidden");
       iidBtn.textContent = `${t("console.inspectIid")} #${job.iid}`;
@@ -1116,6 +1233,13 @@
     return "";
   }
 
+  function logLineElement(entry) {
+    return el("div", { class: `log-line ${classifyLogLine(entry)}` }, [
+      el("span", { class: "log-ts", text: entry.ts || "" }),
+      el("span", { class: "log-text", text: entry.text || "" }),
+    ]);
+  }
+
   function renderConsoleLines() {
     const out = document.getElementById("consoleOutput");
     const filter = document.getElementById("consoleFilter").value.trim().toLowerCase();
@@ -1130,38 +1254,40 @@
     }
 
     const frag = document.createDocumentFragment();
-    lines.forEach((entry) => {
-      frag.appendChild(
-        el("div", { class: `log-line ${classifyLogLine(entry)}` }, [
-          el("span", { class: "log-ts", text: entry.ts || "" }),
-          el("span", { class: "log-text", text: entry.text || "" }),
-        ])
-      );
-    });
+    lines.forEach((entry) => frag.appendChild(logLineElement(entry)));
     out.appendChild(frag);
     if (document.getElementById("autoScrollCheck").checked) {
       out.scrollTop = out.scrollHeight;
     }
   }
 
-  function appendConsoleLine(entry) {
-    state.consoleLines.push(entry);
-    if (state.consoleLines.length > 5000) {
-      state.consoleLines.shift();
-    }
-    const filter = document.getElementById("consoleFilter").value.trim().toLowerCase();
-    if (filter && !(entry.text || "").toLowerCase().includes(filter)) return;
+  const MAX_CONSOLE_LINES = 5000;
 
+  // The page draws several times a second, not once per line
+  function appendConsoleLine(entry) {
+    if (entry.seq <= state.lastSeq) return; // sent again after a reconnect
+    state.lastSeq = entry.seq;
+    state.newLines.push(entry);
+    if (state.newLines.length === 1) setTimeout(flushConsoleLines, 60);
+  }
+
+  function flushConsoleLines() {
+    const added = state.newLines.slice(-MAX_CONSOLE_LINES);
+    state.newLines = [];
+    if (!added.length) return;
+    state.consoleLines = state.consoleLines.concat(added).slice(-MAX_CONSOLE_LINES);
+
+    const filter = document.getElementById("consoleFilter").value.trim().toLowerCase();
+    const shown = filter ? added.filter((l) => (l.text || "").toLowerCase().includes(filter)) : added;
+    if (!shown.length) return;
     const out = document.getElementById("consoleOutput");
     const empty = out.querySelector(".terminal-empty");
     if (empty) empty.remove();
 
-    out.appendChild(
-      el("div", { class: `log-line ${classifyLogLine(entry)}` }, [
-        el("span", { class: "log-ts", text: entry.ts || "" }),
-        el("span", { class: "log-text", text: entry.text || "" }),
-      ])
-    );
+    const frag = document.createDocumentFragment();
+    shown.forEach((entry) => frag.appendChild(logLineElement(entry)));
+    out.appendChild(frag);
+    while (out.childElementCount > MAX_CONSOLE_LINES) out.firstElementChild.remove();
     if (document.getElementById("autoScrollCheck").checked) {
       out.scrollTop = out.scrollHeight;
     }
@@ -1171,17 +1297,28 @@
     closeSse();
     state.activeJobId = jobId;
     state.consoleLines = [];
+    state.newLines = [];
+    state.lastSeq = 0;
     renderConsoleLines();
     if (!jobId) {
       updateConsoleHeader(null);
       return;
     }
     document.getElementById("jobSelector").value = jobId;
+    openStream(jobId, state.jobs.find((j) => j.id === jobId)?.ticket || "");
+  }
 
-    const sse = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/stream`);
+  // Follow the job's output, after the last line that is already here. An EventSource
+  // cannot send our key: the job's ticket is for this address only.
+  function openStream(jobId, ticket) {
+    closeSse();
+    const sse = new EventSource(
+      `/api/jobs/${encodeURIComponent(jobId)}/stream?ticket=${encodeURIComponent(ticket)}&from=${state.lastSeq}`
+    );
     state.sse = sse;
 
     sse.addEventListener("status", (ev) => {
+      if (state.notice === "down") showNotice("");
       try {
         updateConsoleHeader(JSON.parse(ev.data));
       } catch (_) {}
@@ -1194,6 +1331,7 @@
     });
 
     sse.addEventListener("done", (ev) => {
+      flushConsoleLines();
       try {
         updateConsoleHeader(JSON.parse(ev.data));
       } catch (_) {}
@@ -1204,11 +1342,30 @@
     });
 
     sse.onerror = () => {
-      // EventSource may close normally after done
-      if (state.activeJob && state.activeJob.status !== "running") {
-        closeSse();
-      }
+      // The server or the connection has gone. EventSource does not say why, and gives up
+      // for good after an error status, so ask for the job and connect again ourselves.
+      if (state.sse !== sse) return;
+      closeSse();
+      reconnect(jobId, ticket);
     };
+  }
+
+  async function reconnect(jobId, ticket) {
+    try {
+      ticket = (await api(`/api/jobs/${encodeURIComponent(jobId)}`)).job.ticket;
+    } catch (e) {
+      if (jobId !== state.activeJobId || state.sse) return;
+      if (e.notice === "login") return;
+      if (e.status === 404) {
+        updateConsoleHeader(null);
+        toast(t("console.jobGone"), "err");
+        return;
+      }
+    }
+    // also when the panel does not answer: it may only be busy
+    setTimeout(() => {
+      if (jobId === state.activeJobId && !state.sse) openStream(jobId, ticket);
+    }, 3000);
   }
 
   // ------------------------------------------------------------------ Emulations & Inspector
@@ -1336,7 +1493,7 @@
       renderInspectorLogs(item);
       card.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (e) {
-      toast(e.message, "err");
+      reportError(e);
     }
   }
 
@@ -1589,12 +1746,12 @@
         el("button", {
           class: "btn btn-ghost btn-sm",
           text: "Stop",
-          onclick: () => doContainerAction(c.id, "stop"),
+          onclick: (ev) => doContainerAction(c.id, "stop", ev.currentTarget),
         }),
         el("button", {
           class: "btn btn-danger btn-sm",
           text: "Remove",
-          onclick: () => doContainerAction(c.id, "remove"),
+          onclick: (ev) => doContainerAction(c.id, "remove", ev.currentTarget),
         }),
       ]);
       body.appendChild(
@@ -1609,13 +1766,16 @@
     });
   }
 
-  async function doContainerAction(cid, action) {
+  async function doContainerAction(cid, action, button) {
+    button.disabled = true;
+    toast(t("toast.dockerStopping"), "info");
     try {
       await api(`/api/docker/containers/${encodeURIComponent(cid)}/${action}`, { method: "POST" });
-      toast(`${cid}: ${action} OK`, "ok");
+      toast(`${cid.slice(0, 12)}: ${action} OK`, "ok");
       loadDocker();
     } catch (e) {
-      toast(e.message, "err");
+      button.disabled = false;
+      reportError(e);
     }
   }
 
@@ -1628,7 +1788,7 @@
       document.getElementById("dockerLogsPre").textContent = data.logs || "(empty)";
       card.scrollIntoView({ behavior: "smooth" });
     } catch (e) {
-      toast(e.message, "err");
+      reportError(e);
     }
   }
 
@@ -1641,10 +1801,12 @@
     document.querySelectorAll(".lang-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.lang = btn.dataset.lang;
-        localStorage.setItem("firmae_gui_lang", state.lang);
+        storage.set("firmae_gui_lang", state.lang);
         applyI18n();
       });
     });
+
+    document.getElementById("btnNoticeReload").addEventListener("click", () => window.location.reload());
 
     document.getElementById("btnRefreshAll").addEventListener("click", () => {
       loadAll();
@@ -1685,29 +1847,30 @@
     document.querySelectorAll("#brandChips .chip").forEach((chip) => {
       chip.addEventListener("click", () => {
         document.getElementById("brandInput").value = chip.dataset.brand;
+        state.brandByUser = true;
       });
+    });
+    document.getElementById("brandInput").addEventListener("input", () => {
+      state.brandByUser = true;
     });
 
     // Auto-fill guessed brand on firmware selection
-    document.getElementById("firmwareSelect").addEventListener("change", (ev) => {
-      const fw = state.firmwares.find((f) => f.path === ev.target.value);
-      if (fw && fw.guessed_brand) {
-        document.getElementById("brandInput").value = fw.guessed_brand;
-      }
-    });
+    document.getElementById("firmwareSelect").addEventListener("change", guessBrand);
 
     // Delete selected firmware
     document.getElementById("btnDeleteSelectedFw").addEventListener("click", async () => {
       const path = document.getElementById("firmwareSelect").value;
       if (!path) return;
-      if (!window.confirm(`${t("confirm.deleteFw")}\n\n${path}`)) return;
+      const shown = state.firmwares.find((f) => f.path === path)?.display || path;
+      if (!window.confirm(`${t("confirm.deleteFw")}\n\n${shown}`)) return;
       try {
-        await api(`/api/firmwares?path=${encodeURIComponent(path)}`, { method: "DELETE" });
-        toast(t("toast.deleted") + path, "ok");
+        // not in the address: encodeURIComponent throws for a name that is not valid Unicode
+        await api("/api/firmwares", { method: "DELETE", body: { path } });
+        toast(t("toast.deleted") + shown, "ok");
         await loadFirmwares();
         loadStatus();
       } catch (e) {
-        toast(e.message, "err");
+        reportError(e);
       }
     });
 
@@ -1767,7 +1930,7 @@
         selectJob(res.job.id);
         loadStatus();
       } catch (e) {
-        toast(e.message, "err");
+        reportError(e);
       }
     });
 
@@ -1779,10 +1942,12 @@
     document.getElementById("btnStopJob").addEventListener("click", async () => {
       if (!state.activeJobId) return;
       try {
+        document.getElementById("btnStopJob").disabled = true;
         await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/stop`, { method: "POST" });
         toast(t("toast.jobStopped"), "info");
       } catch (e) {
-        toast(e.message, "err");
+        document.getElementById("btnStopJob").disabled = false;
+        reportError(e);
       }
     });
     document.getElementById("btnInspectJobIid").addEventListener("click", () => {
@@ -1841,27 +2006,39 @@
         await loadJobs();
         selectJob(res.job.id);
       } catch (e) {
-        toast(e.message, "err");
+        reportError(e);
       }
+    });
+
+    // Settings: each state of FIRMAE_ETC has its own timeouts
+    document.getElementById("cfgEtc").addEventListener("change", (ev) => {
+      keepCfgTimeouts(!ev.target.checked);
+      showCfgTimeouts();
     });
 
     // Settings save
     document.getElementById("btnSaveConfig").addEventListener("click", async () => {
+      const etc = document.getElementById("cfgEtc").checked;
+      keepCfgTimeouts(etc);
+      const timeouts = state.cfgTimeouts;
+      if (!timeouts) return loadConfig();
       const payload = {
         FIRMAE_BOOT: document.getElementById("cfgBoot").checked,
         FIRMAE_NET: document.getElementById("cfgNet").checked,
         FIRMAE_NVRAM: document.getElementById("cfgNvram").checked,
         FIRMAE_KERNEL: document.getElementById("cfgKernel").checked,
-        FIRMAE_ETC: document.getElementById("cfgEtc").checked,
-        TIMEOUT: parseInt(document.getElementById("cfgTimeout").value, 10),
-        CHECK_TIMEOUT: parseInt(document.getElementById("cfgCheckTimeout").value, 10),
+        FIRMAE_ETC: etc,
+        TIMEOUT_ETC_TRUE: timeouts.true[0],
+        CHECK_TIMEOUT_ETC_TRUE: timeouts.true[1],
+        TIMEOUT_ETC_FALSE: timeouts.false[0],
+        CHECK_TIMEOUT_ETC_FALSE: timeouts.false[1],
         PSQL_IP: document.getElementById("cfgPsqlIp").value.trim(),
       };
       try {
         await api("/api/config", { method: "PUT", body: payload });
         toast(t("toast.saved"), "ok");
       } catch (e) {
-        toast(e.message, "err");
+        reportError(e);
       }
     });
   }

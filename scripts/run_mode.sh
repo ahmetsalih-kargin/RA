@@ -66,11 +66,11 @@ if [ "${OPTION}" = "analyze" ]; then
     mkdir -p "${LOG_DIR}"
     rm -f "${LOG_DIR}/result" "${LOG_DIR}/result.new" "${LOG_DIR}/steps"     # an earlier run's
 
-    # end_early <exit code> <reason>: the analysis did not run, or not to its end.
-    # Recorded like a failed step, so the result is never "true".
+    # end_early <exit code> <reason> [guest]: the analysis did not run, or not to
+    # its end. Recorded like a failed step, so the result is never "true".
     end_early () {
         echo -e "[\033[31m-\033[0m] ${2}" >&2
-        echo "emulation ${1}" >> "${LOG_DIR}/steps"
+        echo "${3:-emulation} ${1}" >> "${LOG_DIR}/steps"
         if grep -q ' 0$' "${LOG_DIR}/steps"; then echo partial; else echo false; fi > "${LOG_DIR}/result.new"
         mv "${LOG_DIR}/result.new" "${LOG_DIR}/result"
     }
@@ -99,14 +99,20 @@ if [ "${OPTION}" = "analyze" ]; then
         }
         trap end_analysis EXIT
 
-        # await <job> <PID>: wait for our background job; fails as soon as process
-        # <PID> is gone. `wait`, unlike a foreground sleep, lets our traps run at once.
+        # await <job> <PID>...: wait for our background job; fails as soon as one of
+        # the processes <PID> is gone. `wait`, unlike a foreground sleep, lets our
+        # traps run at once.
         await () {
-            while kill -0 "${1}" 2>/dev/null && kill -0 "${2}" 2>/dev/null; do
+            local JOB=${1} P
+            shift
+            while true; do
+                for P in "$@"; do
+                    kill -0 "${P}" 2>/dev/null || return 1
+                done
+                kill -0 "${JOB}" 2>/dev/null || return 0
                 sleep 1 &
                 wait $! || true
             done
-            kill -0 "${2}" 2>/dev/null
         }
 
         echo "[*] Waiting web service..."
@@ -117,8 +123,10 @@ if [ "${OPTION}" = "analyze" ]; then
         fi
         "${WORK_DIR}/run_analyze.sh" 9<&- &
         EMU_PID=$!
-        "${CONTAINED[@]}" bash -c 'source ./firmae.config && check_network "$1" false' _ "${IP}" \
-            > "${LOG_DIR}/web_check" &
+        # emulation_runs: QEMU is not visible in there. We watch the emulation out
+        # here, and QEMU must be there after the answer (QEMU_PID below).
+        "${CONTAINED[@]}" bash -c 'source ./firmae.config && emulation_runs () { :; } && check_network "$1" "$2" false' \
+            _ "${IID}" "${IP}" > "${LOG_DIR}/web_check" &
         CHECK_PID=$!
         if ! await "${CHECK_PID}" "${EMU_PID}"; then
             end_early ${EXIT_UNREACHABLE} "The emulation ended before its web service answered; nothing was analyzed"
@@ -142,11 +150,31 @@ if [ "${OPTION}" = "analyze" ]; then
         fi
 
         echo -e "[\033[32m+\033[0m] start pentest!"
-        (cd analyses && exec "${CONTAINED[@]}" ./analyses_all.sh "${IID}" "${BRAND}" "${IP}" "${PSQL_IP}") &
+        # A request can also take the guest off the network while QEMU goes on (a
+        # firmware removed its own address): every later one fails, and the tools
+        # record that as "nothing found". They get the limit too, to wait less than
+        # that for a guest that reboots.
+        GUEST_LIMIT=`guest_limit "${IID}"`
+        (cd analyses && exec "${CONTAINED[@]}" "FIRMAE_GUEST_LIMIT=${GUEST_LIMIT}" \
+            ./analyses_all.sh "${IID}" "${BRAND}" "${IP}" "${PSQL_IP}") &
         TOOLS_PID=$!
-        if ! await "${TOOLS_PID}" "${QEMU_PID}"; then
+        watch_guest "${IP}" "${DEV}" "${GUEST_LIMIT}" 9<&- &> /dev/null &
+        WATCH_PID=$!                   # ends with us (end_analysis)
+        # guest_answers: true once the tools are done and the guest is still there
+        # after them; false if QEMU or the guest is gone
+        guest_answers () {
+            await "${TOOLS_PID}" "${QEMU_PID}" "${WATCH_PID}" || return 1
+            (until guest_on_link "${IP}" "${DEV}" || ! kill -0 $$; do :; done) 9<&- &> /dev/null &
+            await $! "${QEMU_PID}" "${WATCH_PID}"
+        }
+        if ! guest_answers; then
             stop_analysis "${IID}"
-            end_early ${EXIT_UNREACHABLE} "The emulation ended during the analysis; the remaining steps were not run"
+            if kill -0 "${QEMU_PID}" 2>/dev/null; then
+                end_early ${EXIT_UNREACHABLE} "The guest left the network during the analysis: no answer to ping or ARP for\
+ ${GUEST_LIMIT} seconds, although QEMU runs; the remaining steps were not run" guest
+            else
+                end_early ${EXIT_UNREACHABLE} "The emulation ended during the analysis; the remaining steps were not run"
+            fi
         elif ! wait "${TOOLS_PID}" || ! mv "${LOG_DIR}/result.new" "${LOG_DIR}/result"; then
             end_early ${EXIT_ANALYSIS} "The analysis tools stopped with an error (see above)"
             exit ${EXIT_ANALYSIS}
@@ -173,15 +201,17 @@ elif [ "${OPTION}" = "debug" ]; then
     fi
     if [ "${PING_RESULT}" = true ]; then
         echo -e "[\033[32m+\033[0m] Run debug!"
-        while [ ! -f "./scratch/${IID}/run_debug.sh" ];
-        do
-            echo "Wait until emulation was finished"
-            sleep 30
-        done
+        # The pipeline made it before it called us: nobody writes it while we wait.
+        # A link without its run.sh is what an interrupted run can leave.
+        if [ ! -f "./scratch/${IID}/run_debug.sh" ]; then
+            echo -e "[\033[31m-\033[0m] scratch/${IID}/run_debug.sh or the run.sh behind it is missing (an interrupted" \
+                    "run?): delete this image with scripts/delete.sh ${IID} and run the firmware again" >&2
+            exit ${EXIT_UNREACHABLE}
+        fi
         IP=`cat "${WORK_DIR}/ip"`
         "./scratch/${IID}/run_debug.sh" &
         EMU_PID=$!
-        check_network "${IP}" true
+        check_network "${IID}" "${IP}" true
 
         sleep 10
         debug_rc=0
@@ -212,7 +242,7 @@ elif [ "${OPTION}" = "run" ]; then
         ) &
     else
         # IP is empty when the network was not reachable: check_network returns at once
-        check_network "${IP}" false &
+        check_network "${IID}" "${IP}" false &
     fi
     "${WORK_DIR}/run.sh"
 elif [ "${OPTION}" = "boot" ]; then
@@ -221,6 +251,6 @@ elif [ "${OPTION}" = "boot" ]; then
     # ================================
     BOOT_KERNEL_PATH=`get_boot_kernel "${ARCH}" true`
     BOOT_KERNEL=./binaries/`basename "${BOOT_KERNEL_PATH}"`
-    echo -e "[\033[32m+\033[0m] Connect with gdb-multiarch -q ${BOOT_KERNEL} -ex='target remote:1234'"
+    echo -e "[\033[32m+\033[0m] Connect with gdb-multiarch -q ${BOOT_KERNEL} -ex='target remote 127.0.0.1:1234'"
     "${WORK_DIR}/run_boot.sh"
 fi

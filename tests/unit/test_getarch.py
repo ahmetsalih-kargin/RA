@@ -12,6 +12,7 @@ import tempfile
 
 import pytest
 
+from firmae.config import VALID_ARCHS
 from scripts import getArch
 
 pytestmark = pytest.mark.linux
@@ -24,7 +25,14 @@ def elf(machine, big_endian):
     return ident + struct.pack(e + "HHIIIIIHHHHHH", 2, machine, 1, 0, 0, 0, 0, 52, 0, 0, 0, 0, 0)
 
 
-MIPS, ARM = 8, 40
+def elf64(machine, big_endian=False):
+    """The same for a 64-bit executable."""
+    e = ">" if big_endian else "<"
+    ident = b"\x7fELF" + bytes([2, 2 if big_endian else 1, 1]) + b"\x00" * 9
+    return ident + struct.pack(e + "HHIQQQIHHHHHH", 2, machine, 1, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0)
+
+
+MIPS, ARM, AARCH64 = 8, 40, 183
 
 
 def make_tar(path, members):
@@ -61,6 +69,60 @@ def test_detects_architecture(tmp_path, machine, big, expected):
     assert archend == expected
     assert "ELF 32-bit" in filetype
     assert names == ["./bin", "./bin/busybox"]
+
+
+def test_aarch64_is_not_taken_for_32_bit_arm(tmp_path):
+    """`file` says "ARM aarch64": found as "ARM", the firmware got a 32-bit
+    kernel instead of the message that its architecture is not supported."""
+    tar = make_tar(tmp_path / "1.tar.gz", [("./bin/busybox", "file", elf64(AARCH64))])
+    archend, filetype, _ = getArch.detect(tar)
+    assert "ELF 64-bit LSB" in filetype and "aarch64" in filetype
+    assert archend == "arm64el" and archend not in VALID_ARCHS
+
+
+@pytest.mark.parametrize("order", ["64-bit first", "32-bit first"])
+def test_32_bit_programs_decide_when_only_some_are_64_bit(tmp_path, order):
+    """A 64-bit kernel with mostly 32-bit programs: those can be emulated."""
+    members = [("./bin/bcmtool", "file", elf64(AARCH64)),
+               ("./bin/x86tool", "file", elf(3, False)),          # not supported: does not decide either
+               ("./bin/readme", "file", b"plain text\n"),
+               ("./bin/busybox", "file", elf(ARM, False)),
+               ("./usr/sbin/httpd", "file", elf(ARM, False))]
+    if order == "32-bit first":
+        members.reverse()
+    archend, filetype, names = getArch.detect(make_tar(tmp_path / "1.tar.gz", members))
+    assert archend == "armel" and "ELF 32-bit" in filetype
+    assert names == [m[0] for m in members]
+
+
+def test_only_64_bit_programs(tmp_path):
+    tar = make_tar(tmp_path / "1.tar.gz", [
+        ("./bin/busybox", "file", elf64(AARCH64)), ("./bin/sh", "lnk", "./bin/busybox"),
+        ("./sbin/x86tool", "file", elf(3, False)), ("./usr/sbin/httpd", "file", elf64(AARCH64)),
+        ("./lib/libold.so", "file", elf(ARM, False))])            # no program
+    archend, filetype, _ = getArch.detect(tar)
+    assert archend == "arm64el" and "aarch64" in filetype
+
+
+def test_an_unsupported_architecture_still_decides_when_it_is_first(tmp_path):
+    tar = make_tar(tmp_path / "1.tar.gz", [("./bin/a", "file", elf(3, False)), ("./bin/b", "file", elf(ARM, False))])
+    assert getArch.detect(tar)[0] == "intelel"
+
+
+def test_hard_links_to_a_checked_program_are_not_read_again(tmp_path, monkeypatch):
+    """All candidates are looked at in a 64-bit tree, and an applet of a busybox
+    can be a hard link: one `file` run for each, after unpacking from the start."""
+    tar = make_tar(tmp_path / "1.tar.gz", [("./bin/busybox", "file", elf64(AARCH64))]
+                   + [("./bin/applet%d" % i, "lnk", "./bin/busybox") for i in range(50)]
+                   + [("./bin/tool", "lnk", "./lib/tool"), ("./bin/tool2", "lnk", "./lib/tool")])
+    read = []
+    monkeypatch.setattr(getArch, "file_type_of", lambda t, m, d: read.append(m.name) or "ELF 64-bit LSB, ARM aarch64")
+    assert getArch.detect(tar)[0] == "arm64el"
+    assert read == ["./bin/busybox", "./bin/tool"]
+
+
+def test_supported_architectures_are_the_ones_of_the_pipeline():
+    assert sorted(getArch.SUPPORTED) == sorted(VALID_ARCHS)
 
 
 def test_first_candidate_with_architecture_wins_and_others_are_skipped(tmp_path):

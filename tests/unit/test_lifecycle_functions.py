@@ -240,17 +240,23 @@ def network_stubs(tmp_path, curl_ok=False, ping_ok=False):
     stub(bindir, "curl", 'echo "curl $*" >> %s; %s' % (log, "exit 0" if curl_ok else "exit 7"))
     stub(bindir, "ping", 'echo "ping $*" >> %s; %s' % (log, "exit 0" if ping_ok else "exit 1"))
     stub(bindir, "sleep", "exit 0")                        # the 10 s start delay and the 1 s pauses
+    # image 9 has a TAP with each of these guests at its other end
+    stub(bindir, "ip", 'for i in {1..40}; do echo "3: ${T_TAP}    inet 192.0.2.250 peer 192.0.2.$i/32 scope global"; done')
     return bindir, log
 
 
-@pytest.mark.parametrize("call", ["check_network false", 'check_network "" false',
-                                  "check_network", 'IP=""; check_network ${IP} false'])
+# its QEMU runs (the check itself: test_check_py.py, for both implementations)
+UP = "emulation_runs () { [ $1 = 9 ]; }; export T_TAP=$(tap_prefix 9)0; "
+
+
+@pytest.mark.parametrize("call", ["check_network 9 false", 'check_network 9 "" false', "check_network",
+                                  "check_network 9", 'IP=""; check_network 9 ${IP} false'])
 def test_check_network_without_an_ip_returns_at_once(repo_root, tmp_path, call):
     """run_mode.sh `run` called check_network with an empty IP: the for loop never
     ran, the clock never advanced and the function spun at 100% CPU forever."""
     bindir, log = network_stubs(tmp_path)
     t0 = time.time()
-    res = cfg(repo_root, "CHECK_TIMEOUT=3600; " + call, extra_path=bindir)
+    res = cfg(repo_root, UP + "CHECK_TIMEOUT=3600; " + call, extra_path=bindir)
     assert res.returncode == 0, res.stderr
     assert res.stdout.split() == ["None", "false", "false", "-1", "-1"]
     assert time.time() - t0 < 10
@@ -260,17 +266,18 @@ def test_check_network_without_an_ip_returns_at_once(repo_root, tmp_path, call):
 def test_check_network_gives_up_after_check_timeout(repo_root, tmp_path):
     bindir, log = network_stubs(tmp_path)
     t0 = time.time()
-    res = cfg(repo_root, "CHECK_TIMEOUT=2; check_network 192.0.2.1 192.0.2.2 false", extra_path=bindir)
+    res = cfg(repo_root, UP + "CHECK_TIMEOUT=2; echo $T_TAP; check_network 9 192.0.2.1 192.0.2.2 false", extra_path=bindir)
     assert res.returncode == 0, res.stderr
-    assert res.stdout.split() == ["None", "false", "false", "-1", "-1"]
+    tap, *result = res.stdout.split()
+    assert result == ["None", "false", "false", "-1", "-1"]
     assert time.time() - t0 < 20
     calls = log.read_text()
-    assert "curl --max-time 2 --output /dev/null --silent http://192.0.2.2" in calls
+    assert ("curl --noproxy * --max-time 2 --output /dev/null --silent --interface if!%s http://192.0.2.2\n" % tap) in calls
 
 
 def test_check_network_reports_the_web_server(repo_root, tmp_path):
     bindir, _ = network_stubs(tmp_path, curl_ok=True)
-    res = cfg(repo_root, "CHECK_TIMEOUT=60; check_network 192.0.2.7 false", extra_path=bindir)
+    res = cfg(repo_root, UP + "CHECK_TIMEOUT=60; check_network 9 192.0.2.7 false", extra_path=bindir)
     out = res.stdout.split()
     assert out[:3] == ["192.0.2.7", "true", "true"] and float(out[4]) >= 0
 
@@ -293,7 +300,7 @@ def test_check_network_probes_at_most_check_max_ips(repo_root, tmp_path):
     bindir, log = network_stubs(tmp_path)
     fast_clock(bindir, tmp_path, 10)
     ips = " ".join("192.0.2.%d" % i for i in range(1, 41))
-    res = cfg(repo_root, "CHECK_TIMEOUT=360; echo $CHECK_MAX_IPS; check_network %s false" % ips, extra_path=bindir)
+    res = cfg(repo_root, UP + "CHECK_TIMEOUT=360; echo $CHECK_MAX_IPS; check_network 9 %s false" % ips, extra_path=bindir)
     assert res.returncode == 0, res.stderr
     assert res.stdout.split()[0] == "8"
     assert res.stdout.split()[1:] == ["None", "false", "false", "-1", "-1"]
@@ -306,7 +313,7 @@ def test_check_network_checks_the_deadline_after_every_address(repo_root, tmp_pa
     not probed (it was: the clock was read only once per round)."""
     bindir, log = network_stubs(tmp_path)
     fast_clock(bindir, tmp_path, 100)
-    res = cfg(repo_root, "CHECK_TIMEOUT=250; check_network 192.0.2.1 192.0.2.2 192.0.2.3 192.0.2.4 false",
+    res = cfg(repo_root, UP + "CHECK_TIMEOUT=250; check_network 9 192.0.2.1 192.0.2.2 192.0.2.3 192.0.2.4 false",
               extra_path=bindir)
     assert res.returncode == 0, res.stderr
     assert pinged(log) == ["192.0.2.1", "192.0.2.2"]

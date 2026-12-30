@@ -1318,6 +1318,21 @@ html, body {
   color: var(--text-muted);
 }
 
+/* Lasting message: the panel was restarted or does not answer */
+.panel-notice {
+  position: sticky;
+  top: 60px;                    /* below .topbar */
+  z-index: 19;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  background: var(--bg-card-2);
+  border-bottom: 1px solid var(--border-strong);
+  border-left: 4px solid var(--rose);
+}
+
 /* Toasts */
 .toast-stack {
   position: fixed;

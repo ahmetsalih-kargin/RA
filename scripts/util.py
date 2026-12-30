@@ -38,7 +38,7 @@ def query_(query, psql_ip, params=None):
     Database errors (connection, SQL) are raised as psycopg2.Error; they are
     NOT the same thing as "no result".
     """
-    dbh = _connect(psql_ip)
+    dbh = _connect(psql_ip, connect_timeout=15)
     try:
         cur = dbh.cursor()
         try:
@@ -62,15 +62,26 @@ def get_iid(infile, psql_ip):
 
 @contextmanager
 def _extraction_cursor(psql_ip):
-    # The parent holds the extraction lock during these short transactions.
+    # The parent holds locks during these short transactions.
     with closing(_connect(psql_ip, connect_timeout=15)) as db, db, db.cursor() as cur:
         cur.execute("SET LOCAL statement_timeout = '30s'")
         yield cur
 
 
-def register_image(infile, brand, psql_ip):
-    """Reserve the ID for the root-owned copy before launching the extractor."""
-    digest = io_md5(infile)
+def _db_text(name):
+    """A file or directory name for a text column: PostgreSQL takes only UTF-8, any
+    other byte of the name is stored as \\xNN."""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
+def register_image(infile, brand, psql_ip, digest=None):
+    """Reserve the ID for the root-owned copy before launching the extractor.
+    ValueError, and nothing is registered, if the file has another md5 than `digest`."""
+    found = io_md5(infile)
+    if digest not in (None, found):
+        raise ValueError("the firmware file changed meanwhile")
+    digest = found
+    brand = _db_text(brand)
     with _extraction_cursor(psql_ip) as cur:
         # Avoid consuming a new serial number at every stage or retry.
         # ON CONFLICT also handles concurrent first registrations.
@@ -79,12 +90,24 @@ def register_image(infile, brand, psql_ip):
         cur.execute("INSERT INTO image (filename, brand_id, hash) "
                     "SELECT %s, id, %s FROM brand WHERE name=%s "
                     "AND NOT EXISTS (SELECT 1 FROM image WHERE hash=%s) ON CONFLICT (hash) DO NOTHING",
-                    (os.path.basename(infile), digest, brand, digest))
+                    (_db_text(os.path.basename(infile)), digest, brand, digest))
         cur.execute("SELECT id FROM image WHERE hash=%s", (digest,))
         row = cur.fetchone()
         if row is None:
             raise psycopg2.DatabaseError("image row missing after registration")
         return str(row[0])
+
+
+def image_filename(iid, psql_ip):
+    """The name the firmware file had when it was registered, or None."""
+    row = query_("SELECT filename FROM image WHERE id = %s", psql_ip, (iid,))
+    return row[0] if row else None
+
+
+def rootfs_extracted(iid, psql_ip):
+    """Whether this database has seen a root filesystem being extracted for the id."""
+    row = query_("SELECT rootfs_extracted FROM image WHERE id = %s", psql_ip, (iid,))
+    return bool(row and row[0])
 
 
 def record_extraction(iid, psql_ip, *, version=None, completed=None):
@@ -147,7 +170,7 @@ def main(argv):
             return check_connection(psql_ip)
     except (psycopg2.Error, OSError) as e:
         # stdout stays empty so callers can tell "error" from "no record"
-        print("util.py: %s failed: %s" % (argv[1], str(e).strip() or type(e).__name__),
+        print("util.py: %s failed: %s" % (argv[1], printable(" ".join(str(e).split())) or type(e).__name__),
               file=sys.stderr)
         return 1
     return 0

@@ -17,6 +17,20 @@ initialized as follows:
 4. System-specific override values are loaded from keys located at
    `OVERRIDE_POINT` (default: `/firmadyne/libnvram.override`)
 
+This happens once per boot, for all processes together. The first process does
+it while it holds the lock (a semaphore), and records it in the file
+`.libnvram-loaded` in the storage directory. The file is empty while the values
+are being loaded and contains `1` once they are complete. It is not a key: it
+cannot be read or set through the library and is not listed. Processes that call
+`nvram_init()` later neither mount the filesystem nor load the defaults again.
+If the first process crashes while it loads them, the next call of
+`nvram_init()` loads them once more, without the `TABLE()` symbols.
+
+Integers are stored as decimal text, so `nvram_get()` and `nvram_get_int()`
+return the same number. Key names cannot contain a `/`. Setting such a key
+fails. Reading it as a string returns an empty string, like any other missing
+key, when `FIRMAE_NVRAM=true` (the setting in `firmae.config`).
+
 Due to differences in C runtime libraries on various firmware, this library
 is compiled as a dynamically-linked shared library. Since ELF dynamic loaders
 on Linux systems support lazy linking and global symbol resolution scope,
@@ -42,6 +56,8 @@ mipsel. To rebuild them from an existing checkout, install the Ubuntu packages
 run `make -C sources/libnvram guest` from the repository root. Image creation
 prefers these files in `binaries/local/`. The checksum-verified upstream
 downloads in `binaries/` are a fallback and predate the source fixes.
+Updating the checkout does not rebuild `binaries/local/`: libraries that were
+built there before a source change stay in use until the command is run again.
 Existing disk images keep their embedded library until the image is rebuilt.
 
 For a manually built single-architecture image, copy its guest library:
@@ -72,7 +88,8 @@ not binary-level compatibility. As a result, fallbacks need to be manually
 implemented by declaring library functions to be weak symbols and checking for
 initialization before calling them. Currently, uses of `ftok()` are implemented
 in this manner, meaning that semaphores are not used if this function is
-unavailable. This is not desirable, but preferred over a NULL pointer
+unavailable. Processes that start at the same time can then load the defaults
+twice or overwrite each other's values. This is not desirable, but preferred over a NULL pointer
 dereference.
 
 As another example, `stat()` is not necessarily available at the binary level

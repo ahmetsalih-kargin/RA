@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import subprocess
 import sys
 
 import pytest
@@ -343,6 +344,188 @@ def test_main_reports_the_quota_and_fails(ext, tmp_path, monkeypatch, capsys):
                                       str(fw), str(tmp_path / "out")])
     assert ext.main() == 1
     assert "FIRMAE_EXTRACT_TMP_MIB" in capsys.readouterr().err
+
+
+# ------------------------- memory limit of the worker (FIRMAE_EXTRACT_MEM_MIB)
+
+@pytest.mark.linux
+def test_the_memory_limit_holds_for_the_worker_and_its_helpers(ext):
+    import subprocess
+    allocate = "import sys; bytearray(int(sys.argv[1]) << 20)"
+    program = """
+import runpy, subprocess, sys
+runpy.run_path(sys.argv[1])['limit_memory'](100)
+extra = 8 * __import__('os').cpu_count()        # stacks of the helpers' threads
+bytearray(50 << 20)
+subprocess.run([sys.executable, '-c', sys.argv[2], '50'], check=True)
+try:
+    bytearray(100 + extra + 1 << 20)
+except MemoryError:
+    pass
+else:
+    raise SystemExit('no limit')
+res = subprocess.run([sys.executable, '-c', sys.argv[2], str(100 + extra + 1)], capture_output=True, text=True)
+assert res.returncode == 1 and 'MemoryError' in res.stderr, res
+"""
+    subprocess.run([sys.executable, "-c", program, ext.__file__, allocate], check=True, timeout=60)
+
+
+class Scan:
+    """binwalk.scan() stand-in: plays a plugin, which hides every exception."""
+
+    def __init__(self, ext, monkeypatch, work=lambda: None, errors=()):
+        import types
+
+        def scan(*args, **kwargs):
+            try:
+                work()
+            except Exception:
+                pass
+            return [types.SimpleNamespace(errors=[types.SimpleNamespace(exception=e) for e in errors],
+                                          results=[], extractor=types.SimpleNamespace(directory=None))]
+        monkeypatch.setattr(ext, "binwalk_args", lambda: [])
+        monkeypatch.setattr(ext.binwalk, "scan", scan)
+
+
+def memory_worker(ext, tmp_path, limit=100 << 20):
+    fw = tmp_path / "fw.bin"
+    fw.write_bytes(b"\x00" * 64)
+    e = ext.Extractor(str(fw), str(tmp_path / "out"), rootfs=True, kernel=False, numproc=False)
+    e.image_id = "12"
+    e.memory_limit = limit
+    return e
+
+
+@pytest.mark.parametrize("module", ["lzma", "zlib"])
+def test_a_plugin_that_runs_out_of_memory_is_noticed(ext, tmp_path, monkeypatch, module):
+    def out_of_memory(data):
+        raise MemoryError
+    module = getattr(ext, module)
+    monkeypatch.setattr(module, "decompress", out_of_memory)
+    monkeypatch.setattr(ext.ExtractionItem, "_check_blacklist", lambda self: False)
+    Scan(ext, monkeypatch, work=lambda: module.decompress(b""))
+    with pytest.raises(ext.MemoryLimit):
+        memory_worker(ext, tmp_path).extract()
+    assert module.decompress is out_of_memory
+    memory_worker(ext, tmp_path, limit=None).extract()       # no limit: as before
+
+
+def test_a_chain_of_exceptions_with_a_loop_ends(ext):
+    first, second = ValueError(), KeyError()
+    first.__cause__, second.__cause__ = second, first
+    assert not ext.is_memory_error(first)
+
+
+@pytest.mark.parametrize("error, noticed", [(MemoryError(), True), (ValueError(), False)])
+def test_a_memory_error_kept_by_binwalk_is_noticed(ext, tmp_path, monkeypatch, error, noticed):
+    try:                                      # binwalk re-raises as a plain Exception
+        try:
+            raise error
+        except Exception:
+            raise Exception("module failed")
+    except Exception as e:
+        error = e
+    monkeypatch.setattr(ext.ExtractionItem, "_check_blacklist", lambda self: False)
+    Scan(ext, monkeypatch, errors=[error])
+    e = memory_worker(ext, tmp_path)
+    if noticed:
+        with pytest.raises(ext.MemoryLimit):
+            e.extract()
+    else:
+        e.extract()
+
+
+@pytest.mark.parametrize("succeeded, used, own, noticed", [
+    (False, 60, 20, True), (False, 40, 20, False), (True, 60, 20, False), (None, 60, 20, True),
+    (False, 60, 60, False)])        # we were that large when we started it: it need not have used anything
+def test_a_helper_that_runs_out_of_memory_is_noticed(ext, tmp_path, monkeypatch, succeeded, used, own, noticed):
+    import resource
+    import types
+    from binwalk.modules.extractor import Extractor as utilities
+    monkeypatch.setattr(utilities, "execute", lambda self: (succeeded, "7z"))
+    monkeypatch.setattr(resource, "getrusage", lambda who: types.SimpleNamespace(
+        ru_maxrss=(own if who == resource.RUSAGE_SELF else used) << 10))
+    monkeypatch.setattr(ext, "workspace_full", lambda path: False)
+    monkeypatch.setattr(ext.ExtractionItem, "_check_blacklist", lambda self: False)
+    Scan(ext, monkeypatch, work=lambda: utilities.execute(None))
+    e = memory_worker(ext, tmp_path)
+    if noticed:
+        with pytest.raises(ext.MemoryLimit):
+            e.extract()
+    else:
+        e.extract()
+
+
+@pytest.mark.linux
+def test_the_size_of_this_process_is_not_a_helpers(repo_root):
+    """A child counts as large as its parent was when it was started."""
+    program = """if 1:
+        import importlib.util, resource, subprocess, sys
+        spec = importlib.util.spec_from_file_location("ext", sys.argv[1])
+        ext = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ext)
+        limit = 64 << 20
+        data = b"x" * limit
+        del data
+        subprocess.run(["false"])
+        assert resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 > limit // 2
+        assert not ext.helper_used(limit)
+        subprocess.run([sys.executable, "-c", "b'x' * (150 << 20)"])
+        assert ext.helper_used(limit)
+    """
+    # Not started by pytest itself, which may be larger than the helper: the program would count
+    # as that large too. The shell in between does, the program it forks does not; without the
+    # "exit" the shell could become the program instead of forking.
+    subprocess.run(["sh", "-c", '"$@"; exit $?', "sh", sys.executable, "-c", program,
+                    str(repo_root / "sources/extractor/extractor.py")], check=True)
+
+
+def test_a_root_filesystem_found_in_spite_of_the_limit_counts(ext, tmp_path, monkeypatch):
+    def out_of_memory(data):
+        (tmp_path / "out" / "12.tar.gz").write_bytes(b"")          # by another part of the image
+        raise MemoryError
+    monkeypatch.setattr(ext.lzma, "decompress", out_of_memory)
+    monkeypatch.setattr(ext.ExtractionItem, "_check_blacklist", lambda self: False)
+    Scan(ext, monkeypatch, work=lambda: ext.lzma.decompress(b""))
+    e = memory_worker(ext, tmp_path)
+    real = ext.ExtractionItem._extract_in_temp
+    monkeypatch.setattr(ext.ExtractionItem, "_extract_in_temp", lambda self: (real(self), self.update_status()))
+    e.extract()
+    assert e.out_of_memory and e.rootfs_done
+
+
+def test_main_reports_the_memory_limit(ext, tmp_path, monkeypatch, capsys):
+    fw = tmp_path / "fw.bin"
+    fw.write_bytes(b"\x00" * 64)
+    limits = []
+
+    class E:
+        def __init__(self, *a):
+            pass
+
+        def extract(self):
+            assert self.memory_limit == 300 << 20
+            raise ext.MemoryLimit()
+    monkeypatch.setattr(ext, "Extractor", E)
+    monkeypatch.setattr(ext, "limit_memory", limits.append)
+    monkeypatch.setattr(ext, "restrict_worker_connections", lambda: None)
+    monkeypatch.setattr(ext, "restrict_worker_writes", lambda path: None)
+    monkeypatch.setattr(os, "geteuid", lambda: 999)
+    argv = ["extractor.py", "--image-id", "12", "--memory-mib", "300", "-np", "-nk", str(fw), str(tmp_path / "out")]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert ext.main() == ext.EXIT_MEMORY == 4 and limits == [300]
+    assert "FIRMAE_EXTRACT_MEM_MIB" in capsys.readouterr().err
+    for bad in (argv[:1] + argv[3:], argv[:4] + ["0"] + argv[5:]):         # no --image-id; not positive
+        monkeypatch.setattr(sys, "argv", bad)
+        with pytest.raises(SystemExit) as e:
+            ext.main()
+        assert e.value.code == 2
+
+
+@pytest.mark.linux
+def test_the_pipeline_knows_the_exit_code_of_the_memory_limit(ext):
+    from firmae import extractuser
+    assert extractuser.EXIT_MEMORY == ext.EXIT_MEMORY
 
 
 @pytest.mark.linux
