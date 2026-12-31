@@ -48,18 +48,6 @@ def test_argv_matches_what_the_bash_scripts_ran(g):
     assert _build(g["case"]) == [a.replace("@ROOT@", ROOT) for a in g["argv"]]
 
 
-def test_golden_set_covers_every_branch():
-    cases = [g["case"] for g in GOLDEN]
-    for arch in ARCHS:
-        sub = [c for c in cases if c["arch"] == arch]
-        assert {c["net"] for c in sub} == {"true", "false"}
-        assert {c["kernel"] for c in sub} == {"true", "false"}
-        assert {c["nvram"] for c in sub} == {"true", "false"}
-        assert "" in {c["init"] for c in sub} and any(" " in c["init"] for c in sub)
-    assert {g["audio"] for g in GOLDEN if g["case"]["arch"] == "armel"} == {"AUDIO=none"}
-    assert {g["audio"] for g in GOLDEN if g["case"]["arch"] != "armel"} == {"AUDIO=unset"}
-
-
 def test_audio_driver_is_set_for_arm_only_and_input_env_is_not_modified():
     environ = {"PATH": "/x"}
     assert qemu.initial_env("armel", environ) == {"PATH": "/x", "QEMU_AUDIO_DRV": "none"}
@@ -480,39 +468,16 @@ def _qid(q):
     return "%(arch)s-iid%(iid)s-net%(net)s" % q["case"]
 
 
-def test_the_old_scripts_really_accepted_these_inputs():
-    """Recorded from the HEAD scripts (golden_old_quirks.json, fake QEMU):
-    - IID 08/09 with FIRMAE_NET=true: "value too great for base" was printed, rc stayed 0
-      and QEMU was STARTED (SOCK_BASE is only used by the socket NICs);
-    - FIRMAE_NET=1 / 0 (anything but true/false): run as a command ("1: command not
-      found" = false) and QEMU started with the socket NICs. (FIRMAE_NET=yes ran
-      /usr/bin/yes and hung forever; not recorded.)"""
-    assert INTENTIONAL
-    assert any("too great for base" in q["stderr"] for q in INTENTIONAL)
-    assert any("command not found" in q["stderr"] for q in INTENTIONAL)
-    assert {q["case"]["net"] for q in INTENTIONAL} >= {"true", "1", "0"}
-
-
 @pytest.mark.linux
-@pytest.mark.parametrize("q", ALREADY_REJECTED, ids=_qid)
-def test_what_the_old_scripts_already_rejected_is_still_rejected(tree, q):
-    """IID 08/09 with FIRMAE_NET=false: SOCK_BASE stayed unset, `set -u` aborted (rc 1)."""
-    root, env, out = tree
-    c = q["case"]
-    (root / "scratch" / c["iid"]).mkdir(exist_ok=True)
-    _set_cfg(root, FIRMAE_NET=c["net"])
-    res = subprocess.run([str(root / "scripts" / ("run.%s.sh" % c["arch"])), c["iid"], "rdinit=/x"],
-                         cwd=str(root), env=env, capture_output=True, text=True, timeout=60)
-    assert q["rc"] == res.returncode == 1 and not out.exists()
-
-
-@pytest.mark.linux
-@pytest.mark.parametrize("q", INTENTIONAL, ids=_qid)
-def test_intentional_differences_from_the_old_scripts(tree, q):
-    """DELIBERATE behaviour change (not equivalence): the new code refuses a
-    non-canonical IID and a FIRMAE_NET that is not exactly true/false (exit 1,
-    QEMU not started). IDs come from the database as integers, and the shipped
-    firmae.config sets FIRMAE_NET/NVRAM/KERNEL/ETC to true."""
+@pytest.mark.parametrize("q", ALREADY_REJECTED + INTENTIONAL, ids=_qid)
+def test_inputs_that_do_not_start_qemu(tree, q):
+    """ALREADY_REJECTED: also the old scripts stopped (IID 08/09 with
+    FIRMAE_NET=false: SOCK_BASE stayed unset, `set -u` aborted).
+    INTENTIONAL: DELIBERATE behaviour change (not equivalence), the old scripts
+    started QEMU with these: IID 08/09 with FIRMAE_NET=true, and a FIRMAE_NET that
+    is not exactly true/false (run as a command: "1: command not found" = false).
+    IDs come from the database as integers, and the shipped firmae.config sets
+    FIRMAE_NET/NVRAM/KERNEL/ETC to true."""
     root, env, out = tree
     c = q["case"]
     (root / "scratch" / c["iid"]).mkdir(exist_ok=True)

@@ -30,7 +30,7 @@ BRANCH_SUFFIXES = {True: "_ETC_TRUE", False: "_ETC_FALSE"}
 # Line patterns for the editable top-level assignments in firmae.config
 _BOOL_LINE_RE = re.compile(r"^([ \t]*)(FIRMAE_(?:BOOT|NET|NVRAM|KERNEL|ETC))=(true|false)([ \t]*(?:#.*)?)$")
 _TIMEOUT_LINE_RE = re.compile(r"^([ \t]*)(TIMEOUT|CHECK_TIMEOUT)=([0-9]+)([ \t]*(?:#.*)?)$")
-_PSQL_IP_RE = re.compile(r"^([ \t]*)PSQL_IP=([0-9A-Za-z._:-]+)([ \t]*(?:#.*)?)$")
+_PSQL_IP_RE = re.compile(r"^([ \t]*)(PSQL_IP)=([0-9A-Za-z._:-]+)([ \t]*(?:#.*)?)$")
 
 # Safe IP/hostname validation
 _HOST_RE = re.compile(r"^[0-9A-Za-z._:-]{1,64}$")
@@ -40,6 +40,35 @@ def config_path(root):
     return os.path.join(root, "firmae.config")
 
 
+def _assignments(lines):
+    """For each line (name, match): the setting that it assigns, named as in read_config(),
+    and its indent, variable, value and tail. The name is None for any other line."""
+    etc = docker = None         # True in the first branch of that `if`, False after its `else`
+    for line in lines:
+        name, stripped = None, line.strip()
+        if match := _BOOL_LINE_RE.match(line):
+            name = match.group(2)
+        elif stripped.startswith("if (${FIRMAE_ETC})"):
+            etc = True
+        elif etc and stripped == "else":
+            etc = False
+        elif etc is not None and stripped == "fi":
+            etc = None
+        elif 'if [ -n "${FIRMAE_DOCKER-}" ]' in stripped:
+            docker = True
+        elif docker and stripped == "else":
+            docker = False
+        elif docker is not None and stripped == "fi":
+            docker = None
+        elif match := _TIMEOUT_LINE_RE.match(line):
+            if etc is not None:
+                name = match.group(2) + BRANCH_SUFFIXES[etc]
+        elif match := _PSQL_IP_RE.match(line):
+            if docker is not None:
+                name = "PSQL_IP_DOCKER" if docker else "PSQL_IP"
+        yield name, match
+
+
 def read_config(root):
     """Parse key editable settings directly from `firmae.config` (works on Windows and Linux)."""
     path = config_path(root)
@@ -47,87 +76,20 @@ def read_config(root):
         raise FileNotFoundError(f"firmae.config not found at {path}")
 
     with _LOCK, open(path, "r", encoding="utf-8", errors="replace") as f:
-        lines = f.readlines()
+        lines = [line.rstrip("\r\n") for line in f]
 
-    booleans = {k: True for k in BOOL_KEYS}
-    # firmae.config has two branches: if (${FIRMAE_ETC}) ... else ...
-    timeouts_etc_true = {"TIMEOUT": 360, "CHECK_TIMEOUT": 360}
-    timeouts_etc_false = {"TIMEOUT": 60, "CHECK_TIMEOUT": 60}
-    psql_ip_host = "127.0.0.1"
-    psql_ip_docker = "172.17.0.1"
-
-    in_etc_if = False
-    in_etc_else = False
-    in_docker_if = False
-    in_docker_else = False
-
-    for raw_line in lines:
-        line = raw_line.rstrip("\r\n")
-        stripped = line.strip()
-
-        m_bool = _BOOL_LINE_RE.match(line)
-        if m_bool:
-            booleans[m_bool.group(2)] = m_bool.group(3) == "true"
-            continue
-
-        if stripped.startswith("if (${FIRMAE_ETC})"):
-            in_etc_if = True
-            in_etc_else = False
-            continue
-        if in_etc_if and stripped == "else":
-            in_etc_if = False
-            in_etc_else = True
-            continue
-        if (in_etc_if or in_etc_else) and stripped == "fi":
-            in_etc_if = False
-            in_etc_else = False
-            continue
-
-        if 'if [ -n "${FIRMAE_DOCKER-}" ]' in stripped:
-            in_docker_if = True
-            in_docker_else = False
-            continue
-        if in_docker_if and stripped == "else":
-            in_docker_if = False
-            in_docker_else = True
-            continue
-        if (in_docker_if or in_docker_else) and stripped == "fi":
-            in_docker_if = False
-            in_docker_else = False
-            continue
-
-        m_to = _TIMEOUT_LINE_RE.match(line)
-        if m_to:
-            key, val = m_to.group(2), int(m_to.group(3))
-            if in_etc_if:
-                timeouts_etc_true[key] = val
-            elif in_etc_else:
-                timeouts_etc_false[key] = val
-            continue
-
-        m_ip = _PSQL_IP_RE.match(line)
-        if m_ip:
-            if in_docker_if:
-                psql_ip_docker = m_ip.group(2)
-            elif in_docker_else:
-                psql_ip_host = m_ip.group(2)
-
-    active_timeouts = timeouts_etc_true if booleans["FIRMAE_ETC"] else timeouts_etc_false
-    return {
-        "FIRMAE_BOOT": booleans["FIRMAE_BOOT"],
-        "FIRMAE_NET": booleans["FIRMAE_NET"],
-        "FIRMAE_NVRAM": booleans["FIRMAE_NVRAM"],
-        "FIRMAE_KERNEL": booleans["FIRMAE_KERNEL"],
-        "FIRMAE_ETC": booleans["FIRMAE_ETC"],
-        "TIMEOUT": active_timeouts["TIMEOUT"],
-        "CHECK_TIMEOUT": active_timeouts["CHECK_TIMEOUT"],
-        "TIMEOUT_ETC_TRUE": timeouts_etc_true["TIMEOUT"],
-        "CHECK_TIMEOUT_ETC_TRUE": timeouts_etc_true["CHECK_TIMEOUT"],
-        "TIMEOUT_ETC_FALSE": timeouts_etc_false["TIMEOUT"],
-        "CHECK_TIMEOUT_ETC_FALSE": timeouts_etc_false["CHECK_TIMEOUT"],
-        "PSQL_IP": psql_ip_host,
-        "PSQL_IP_DOCKER": psql_ip_docker,
-    }
+    cfg = {k: True for k in BOOL_KEYS}
+    cfg.update(TIMEOUT_ETC_TRUE=360, CHECK_TIMEOUT_ETC_TRUE=360,
+               TIMEOUT_ETC_FALSE=60, CHECK_TIMEOUT_ETC_FALSE=60,
+               PSQL_IP="127.0.0.1", PSQL_IP_DOCKER="172.17.0.1")
+    for name, match in _assignments(lines):
+        if name in BOOL_KEYS:
+            cfg[name] = match.group(3) == "true"
+        elif name:
+            cfg[name] = match.group(3) if name.startswith("PSQL_IP") else int(match.group(3))
+    for key in INT_KEYS:        # those of the active branch
+        cfg[key] = cfg[key + BRANCH_SUFFIXES[cfg["FIRMAE_ETC"]]]
+    return cfg
 
 
 def _write_config(path, text):
@@ -166,22 +128,19 @@ def _update_config(root, updates):
 
     current = read_config(root)
 
+    wanted = dict(current)              # setting -> value, for every line that sets it
+    del wanted["PSQL_IP_DOCKER"]        # not edited here: its lines stay as they are
+
     # Validate booleans
-    new_bools = {}
     for key in BOOL_KEYS:
         if key in updates:
-            val = updates[key]
-            if not isinstance(val, bool):
+            if not isinstance(updates[key], bool):
                 raise ValueError(f"{key} must be a boolean")
-            new_bools[key] = val
-        else:
-            new_bools[key] = current[key]
+            wanted[key] = updates[key]
 
     # Validate timeouts. TIMEOUT means the FIRMAE_ETC branch that is active afterwards,
     # TIMEOUT_ETC_TRUE and TIMEOUT_ETC_FALSE name the branch themselves.
-    etc_active = new_bools["FIRMAE_ETC"]
-    new_timeouts = {etc: {key: current[key + suffix] for key in INT_KEYS}
-                    for etc, suffix in BRANCH_SUFFIXES.items()}
+    etc_active = wanted["FIRMAE_ETC"]
 
     def seconds(name):
         val = updates[name]
@@ -193,86 +152,27 @@ def _update_config(root, updates):
         # Together with a switched FIRMAE_ETC, the other branch's own value was only
         # carried over from the display: 360 must not replace the 60 of this branch.
         if key in updates and (seconds(key) != current[key] or etc_active == current["FIRMAE_ETC"]):
-            new_timeouts[etc_active][key] = seconds(key)
-        for etc, suffix in BRANCH_SUFFIXES.items():
+            wanted[key + BRANCH_SUFFIXES[etc_active]] = seconds(key)
+        for suffix in BRANCH_SUFFIXES.values():
             if key + suffix in updates:
-                new_timeouts[etc][key] = seconds(key + suffix)
+                wanted[key + suffix] = seconds(key + suffix)
 
-    new_psql_ip = current["PSQL_IP"]
     if "PSQL_IP" in updates:
         val = str(updates["PSQL_IP"]).strip()
         if not _HOST_RE.fullmatch(val):
             raise ValueError("Invalid PSQL_IP value")
-        new_psql_ip = val
+        wanted["PSQL_IP"] = val
 
     # Only the assignments change: line ends and bytes that are not UTF-8 stay as they are
     with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
         old_lines = f.read().split("\n")
-    out_lines = []          # one for each old line, without a "\r" at the end
-
-    in_etc_if = False
-    in_etc_else = False
-    in_docker_if = False
-    in_docker_else = False
-
-    for line in (old.removesuffix("\r") for old in old_lines):
-        stripped = line.strip()
-
-        m_bool = _BOOL_LINE_RE.match(line)
-        if m_bool:
-            indent, key, _, tail = m_bool.groups()
-            val_str = "true" if new_bools[key] else "false"
-            out_lines.append(f"{indent}{key}={val_str}{tail}")
-            continue
-
-        if stripped.startswith("if (${FIRMAE_ETC})"):
-            in_etc_if = True
-            in_etc_else = False
-            out_lines.append(line)
-            continue
-        if in_etc_if and stripped == "else":
-            in_etc_if = False
-            in_etc_else = True
-            out_lines.append(line)
-            continue
-        if (in_etc_if or in_etc_else) and stripped == "fi":
-            in_etc_if = False
-            in_etc_else = False
-            out_lines.append(line)
-            continue
-
-        if 'if [ -n "${FIRMAE_DOCKER-}" ]' in stripped:
-            in_docker_if = True
-            in_docker_else = False
-            out_lines.append(line)
-            continue
-        if in_docker_if and stripped == "else":
-            in_docker_if = False
-            in_docker_else = True
-            out_lines.append(line)
-            continue
-        if (in_docker_if or in_docker_else) and stripped == "fi":
-            in_docker_if = False
-            in_docker_else = False
-            out_lines.append(line)
-            continue
-
-        m_to = _TIMEOUT_LINE_RE.match(line)
-        if m_to:
-            indent, key, _, tail = m_to.groups()
-            if in_etc_if:
-                out_lines.append(f"{indent}{key}={new_timeouts[True][key]}{tail}")
-                continue
-            if in_etc_else:
-                out_lines.append(f"{indent}{key}={new_timeouts[False][key]}{tail}")
-                continue
-
-        m_ip = _PSQL_IP_RE.match(line)
-        if m_ip and in_docker_else:
-            indent, _, tail = m_ip.groups()
-            out_lines.append(f"{indent}PSQL_IP={new_psql_ip}{tail}")
-            continue
-
+    lines = [old.removesuffix("\r") for old in old_lines]
+    out_lines = []
+    for line, (name, match) in zip(lines, _assignments(lines)):
+        if name in wanted:
+            indent, variable, _, tail = match.groups()
+            value = str(wanted[name]).lower() if name in BOOL_KEYS else wanted[name]
+            line = f"{indent}{variable}={value}{tail}"
         out_lines.append(line)
 
     _write_config(path, "\n".join(new + ("\r" if old.endswith("\r") else "")

@@ -125,7 +125,7 @@ class World:
 
     def start(self, web="true", **extra):
         return subprocess.Popen(["bash", "scripts/run_mode.sh", "analyze", "9", "mipsel", "brand", IP, web,
-                                 "true", "127.0.0.1"], cwd=self.root, env=dict(self.env, **extra), text=True,
+                                 "true"], cwd=self.root, env=dict(self.env, **extra), text=True,
                                 stdin=subprocess.DEVNULL, stdout=self.out.open("w"), stderr=subprocess.STDOUT,
                                 start_new_session=True)
 
@@ -173,7 +173,7 @@ def test_the_tools_run_confined_and_the_result_is_published(world):
     log = world.lines()
     installed = next(i for i, c in enumerate(log) if " -I OUTPUT " in c)
     removed = next(i for i, c in enumerate(log) if " -D OUTPUT " in c)
-    assert installed < log.index("emulation") < log.index("tools 9 brand %s 127.0.0.1" % IP) < removed
+    assert installed < log.index("emulation") < log.index("tools 9 brand %s" % IP) < removed
     assert "rules: " + world.rule() in log
     assert not any(c.startswith("tool") for c in log[removed:])
     assert world.recorded() == (["nmap 0"], ["true"])

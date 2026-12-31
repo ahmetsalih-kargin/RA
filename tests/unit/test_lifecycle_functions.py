@@ -249,8 +249,7 @@ def network_stubs(tmp_path, curl_ok=False, ping_ok=False):
 UP = "emulation_runs () { [ $1 = 9 ]; }; export T_TAP=$(tap_prefix 9)0; "
 
 
-@pytest.mark.parametrize("call", ["check_network 9 false", 'check_network 9 "" false', "check_network",
-                                  "check_network 9", 'IP=""; check_network 9 ${IP} false'])
+@pytest.mark.parametrize("call", ["check_network 9", 'check_network 9 ""', "check_network", 'IP=""; check_network 9 ${IP}'])
 def test_check_network_without_an_ip_returns_at_once(repo_root, tmp_path, call):
     """run_mode.sh `run` called check_network with an empty IP: the for loop never
     ran, the clock never advanced and the function spun at 100% CPU forever."""
@@ -266,7 +265,7 @@ def test_check_network_without_an_ip_returns_at_once(repo_root, tmp_path, call):
 def test_check_network_gives_up_after_check_timeout(repo_root, tmp_path):
     bindir, log = network_stubs(tmp_path)
     t0 = time.time()
-    res = cfg(repo_root, UP + "CHECK_TIMEOUT=2; echo $T_TAP; check_network 9 192.0.2.1 192.0.2.2 false", extra_path=bindir)
+    res = cfg(repo_root, UP + "CHECK_TIMEOUT=2; echo $T_TAP; check_network 9 192.0.2.1 192.0.2.2", extra_path=bindir)
     assert res.returncode == 0, res.stderr
     tap, *result = res.stdout.split()
     assert result == ["None", "false", "false", "-1", "-1"]
@@ -277,7 +276,7 @@ def test_check_network_gives_up_after_check_timeout(repo_root, tmp_path):
 
 def test_check_network_reports_the_web_server(repo_root, tmp_path):
     bindir, _ = network_stubs(tmp_path, curl_ok=True)
-    res = cfg(repo_root, UP + "CHECK_TIMEOUT=60; check_network 9 192.0.2.7 false", extra_path=bindir)
+    res = cfg(repo_root, UP + "CHECK_TIMEOUT=60; check_network 9 192.0.2.7", extra_path=bindir)
     out = res.stdout.split()
     assert out[:3] == ["192.0.2.7", "true", "true"] and float(out[4]) >= 0
 
@@ -300,7 +299,7 @@ def test_check_network_probes_at_most_check_max_ips(repo_root, tmp_path):
     bindir, log = network_stubs(tmp_path)
     fast_clock(bindir, tmp_path, 10)
     ips = " ".join("192.0.2.%d" % i for i in range(1, 41))
-    res = cfg(repo_root, UP + "CHECK_TIMEOUT=360; echo $CHECK_MAX_IPS; check_network 9 %s false" % ips, extra_path=bindir)
+    res = cfg(repo_root, UP + "CHECK_TIMEOUT=360; echo $CHECK_MAX_IPS; check_network 9 %s" % ips, extra_path=bindir)
     assert res.returncode == 0, res.stderr
     assert res.stdout.split()[0] == "8"
     assert res.stdout.split()[1:] == ["None", "false", "false", "-1", "-1"]
@@ -313,7 +312,7 @@ def test_check_network_checks_the_deadline_after_every_address(repo_root, tmp_pa
     not probed (it was: the clock was read only once per round)."""
     bindir, log = network_stubs(tmp_path)
     fast_clock(bindir, tmp_path, 100)
-    res = cfg(repo_root, UP + "CHECK_TIMEOUT=250; check_network 9 192.0.2.1 192.0.2.2 192.0.2.3 192.0.2.4 false",
+    res = cfg(repo_root, UP + "CHECK_TIMEOUT=250; check_network 9 192.0.2.1 192.0.2.2 192.0.2.3 192.0.2.4",
               extra_path=bindir)
     assert res.returncode == 0, res.stderr
     assert pinged(log) == ["192.0.2.1", "192.0.2.2"]
@@ -336,7 +335,7 @@ def test_run_mode_run_with_unknown_ip_does_not_spin(repo_root, tmp_path):
     e = dict(os.environ, PATH="%s:%s" % (bindir, os.environ["PATH"]))
     e.pop("FIRMAE_DOCKER", None)
     t0 = time.time()
-    res = subprocess.run(["bash", "-c", 'bash scripts/run_mode.sh run 987 mipsel "" "" false false 127.0.0.1; wait'],
+    res = subprocess.run(["bash", "-c", 'bash scripts/run_mode.sh run 987 mipsel "" "" false false; wait'],
                          cwd=root, env=e, capture_output=True, text=True, timeout=60)
     assert res.returncode == 0, res.stderr
     assert "emulation-ran" in res.stdout

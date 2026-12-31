@@ -1,7 +1,7 @@
 #!/bin/bash
 
-if [ $# -ne 4 ]; then
-    echo "$0: Usage: ./analyses_all.sh [iid] [brand] [target address] [sql ip]"
+if [ $# -ne 3 ]; then
+    echo "$0: Usage: ./analyses_all.sh [iid] [brand] [target address]"
     exit 1
 fi
 
@@ -20,7 +20,6 @@ fi
 IID="${1}"
 BRAND="${2}"
 TARGET="${3}"
-PSQL_IP="${4}"
 WORK_DIR="$(get_scratch "${IID}")"
 LOG_DIR="${WORK_DIR}/analysis_log"
 EXPLOIT_DIR="$LOG_DIR/exploits"
@@ -29,7 +28,7 @@ EXPLOIT_DIR="$LOG_DIR/exploits"
 exec 9<&-
 
 # FIRMAE_TIMEOUT_ANALYSIS_STEP: the longest time of one step in seconds, 0 = no
-# limit. Read like the other FIRMAE_TIMEOUT_* (firmae/pipeline.py): at most a week,
+# limit. Read like the other FIRMAE_TIMEOUT_* (firmae/settings.py): at most a week,
 # and anything but a plain number counts as not set.
 STEP_LIMIT=14400
 if [[ "${FIRMAE_TIMEOUT_ANALYSIS_STEP:-}" =~ ^[[:space:]]*0*([[:digit:]]{1,12})[[:space:]]*$ ]]; then

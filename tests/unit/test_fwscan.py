@@ -17,6 +17,10 @@ BINARY = (b"\x7fELF\x00\x01\x02index.cgi\x00ab\x00login.cgi\x00?user=\x00pass=\x
           b"\xff\xfe" * 10)
 
 
+def strings_of(path):
+    return list(fwscan.iter_strings(str(path)))
+
+
 def make_tree(root, names_exec=("www/cgi-bin/apply.cgi", "sbin/httpcgi")):
     for rel in names_exec:
         p = root / rel
@@ -59,7 +63,7 @@ def test_symlinks_out_of_the_tree_are_not_read(tmp_path):
     fw.mkdir()
     (fw / "evil.cgi").symlink_to(secret)
     (fw / "evil.htm").symlink_to(secret)
-    assert fwscan.strings_of(str(fw / "evil.cgi")) == []
+    assert strings_of(fw / "evil.cgi") == []
     assert fwscan.grep_files(str(fw), rb"action=", ignore_case=True) == []
     assert fwscan.grep_lines(str(fw), rb"TOPSECRET") == []
     # the symlink itself is still listed by find_entries, like `find`
@@ -75,7 +79,7 @@ def test_fifos_and_devices_do_not_block(tmp_path):
     signal.alarm(10)          # fail instead of hanging forever if a FIFO is opened
     try:
         assert fwscan.grep_files(str(fw), rb"action=", ignore_case=True) == [str(fw / "real.htm")]
-        assert fwscan.strings_of(str(fw / "pipe.htm")) == []
+        assert strings_of(fw / "pipe.htm") == []
     finally:
         signal.alarm(0)
 
@@ -85,7 +89,7 @@ def test_fifos_and_devices_do_not_block(tmp_path):
 def test_strings_follow_gnu_rules(tmp_path):
     f = tmp_path / "b"
     f.write_bytes(b"abc\x00abcd\x00tab\there\x00\x80\x81longer string\n")
-    assert fwscan.strings_of(str(f)) == ["abcd", "tab\there", "longer string"]
+    assert strings_of(f) == ["abcd", "tab\there", "longer string"]
 
 
 def test_strings_matching_sorts_and_dedups(tmp_path):
@@ -97,7 +101,7 @@ def test_strings_matching_sorts_and_dedups(tmp_path):
 def test_missing_root_yields_nothing(tmp_path):
     assert fwscan.find_entries(str(tmp_path / "nope"), "*") == []
     assert fwscan.grep_files(str(tmp_path / "nope"), rb"x") == []
-    assert fwscan.strings_of(str(tmp_path / "nope")) == []
+    assert strings_of(tmp_path / "nope") == []
 
 
 def test_long_printable_run_with_trailing_binary_is_linear(tmp_path):
@@ -106,7 +110,7 @@ def test_long_printable_run_with_trailing_binary_is_linear(tmp_path):
     f = tmp_path / "big"
     f.write_bytes(b"a" * (4 << 20) + b"\x00tail string")
     t = time.time()
-    got = fwscan.strings_of(str(f))
+    got = strings_of(f)
     assert time.time() - t < 10
     assert [len(s) for s in got] == [4 << 20, 11]
 
@@ -175,7 +179,7 @@ def test_only_the_start_of_a_huge_file_is_scanned(tmp_path, monkeypatch):
     monkeypatch.setattr(fwscan, "MAX_STRINGS", 2 * fwscan.CHUNK)
     f = tmp_path / "big"
     f.write_bytes(b"start\0" + b"\0" * (2 * fwscan.CHUNK) + b"behind\0")
-    assert fwscan.strings_of(str(f)) == ["start"]
+    assert strings_of(f) == ["start"]
 
 
 def test_a_text_file_is_read_up_to_a_limit(tmp_path):

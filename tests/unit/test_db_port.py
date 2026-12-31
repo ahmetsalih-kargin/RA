@@ -2,6 +2,7 @@
 connection; unset, libpq's own default (PGPORT, else 5432) applies as before."""
 
 import importlib.util
+import pathlib
 import re
 import shutil
 import subprocess
@@ -10,8 +11,7 @@ import types
 
 import pytest
 
-CONNECTING = ("scripts/util.py", "scripts/tar2db.py", "scripts/getArch.py",
-              "sources/extractor/extractor.py")
+CONNECTING = ("scripts/util.py", "sources/extractor/extractor.py")
 
 
 def connect_calls(text):
@@ -35,6 +35,25 @@ def test_every_connection_takes_the_port_from_firmae_db_port(repo_root, rel):
         assert ('port=os.environ.get("FIRMAE_DB_PORT") or None' in args
                 or "port=db_port()" in args), (rel, args)
         assert not re.search(r"port\s*=\s*['\"]?5432", args)
+
+
+@pytest.mark.parametrize("script", ["getArch", "tar2db"])
+@pytest.mark.parametrize("port, password", [(None, None), ("5434", "s3cret")])
+def test_the_stage_scripts_connect_like_util(monkeypatch, tmp_path, script, port, password):
+    """Also when run as a file, where util.py is found next to them. No time limit of
+    their own: the pipeline sets PGCONNECT_TIMEOUT."""
+    repo = pathlib.Path(__file__).resolve().parents[2]
+    (tmp_path / "psycopg2.py").write_text("Error = Exception\n"
+                                          "def connect(**kw):\n    raise SystemExit(repr(sorted(kw.items())))\n")
+    call = {"getArch": "getArch.record('5', 'mipsel', 'ELF', '192.0.2.9')",
+            "tar2db": "tar2db.psql_ip = '192.0.2.9'; tar2db.getFileHashes = lambda f: ([], []); tar2db.process(5, 'x')"}
+    env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
+    env.update({k: v for k, v in (("FIRMAE_DB_PORT", port), ("FIRMAE_DB_PASSWORD", password)) if v})
+    code = "import sys; sys.path.insert(0, %r); import %s; %s" % (str(repo / "scripts"), script, call[script])
+    res = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert res.stderr.strip() == repr([("database", "firmware"), ("host", "192.0.2.9"),
+                                       ("password", password or "firmadyne"), ("port", port),
+                                       ("user", "firmadyne")])
 
 
 @pytest.fixture

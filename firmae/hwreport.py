@@ -29,7 +29,6 @@ directory or hard-linked file is never written, with or without --force.
 
 import argparse
 import csv
-import errno
 import io
 import json
 import os

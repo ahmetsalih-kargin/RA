@@ -7,10 +7,14 @@ import time
 import pytest
 
 from firmae import hwserial
-from firmae.hwserial import scan_serial_log, scan_serial_logs
+from firmae.hwserial import scan_serial_logs
 
 FIX = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                    "fixtures", "serial")
+
+
+def scan_serial_log(path, **kw):
+    return scan_serial_logs([path], **kw)
 
 
 def fx(name):

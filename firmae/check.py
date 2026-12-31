@@ -50,6 +50,7 @@ if not __package__:
 
 from firmae import config, hostfwd, procutil  # noqa: E402
 from firmae.errors import FirmAEError  # noqa: E402
+from firmae.guestaddr import unusable_guest_ip_reason  # noqa: E402
 
 EXIT_FAILURE = 1
 SIGNAL_EXIT = {signal.SIGINT: 130, signal.SIGTERM: 143, signal.SIGHUP: 129}
@@ -337,29 +338,6 @@ def _shown(token):
     """An untrusted token for a message: printable ASCII only, bounded."""
     r = repr(token[:64])
     return r + ("..." if len(token) > 64 else "")
-
-
-_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
-_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
-
-
-def unusable_guest_ip_reason(addr):
-    """None for an address the host may probe as the guest's (private or
-    public unicast), else why not. The same definition as isGuestIpv4 in
-    scripts/makeNetwork.py and emu_guest_ipv4 in scripts/emulate.sh."""
-    if addr == _BROADCAST:
-        return "limited broadcast"
-    if addr.is_loopback:
-        return "loopback"
-    if addr.is_unspecified or addr in _THIS_NETWORK:
-        return "unspecified / this network (0.0.0.0/8)"
-    if addr.is_multicast:
-        return "multicast"
-    if addr.is_link_local:
-        return "link-local"
-    if addr.is_reserved:
-        return "reserved"
-    return None
 
 
 def usable_guest_ip(ip):

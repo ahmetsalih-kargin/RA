@@ -25,7 +25,7 @@ def db_port():
     return os.environ.get("FIRMAE_DB_PORT") or None
 
 
-def _connect(psql_ip, **options):
+def connect(psql_ip, **options):
     return psycopg2.connect(
         database="firmware", user="firmadyne", password=os.environ.get("FIRMAE_DB_PASSWORD", "firmadyne"), host=psql_ip,
         port=db_port(), **options
@@ -38,7 +38,7 @@ def query_(query, psql_ip, params=None):
     Database errors (connection, SQL) are raised as psycopg2.Error; they are
     NOT the same thing as "no result".
     """
-    dbh = _connect(psql_ip, connect_timeout=15)
+    dbh = connect(psql_ip, connect_timeout=15)
     try:
         cur = dbh.cursor()
         try:
@@ -63,7 +63,7 @@ def get_iid(infile, psql_ip):
 @contextmanager
 def _extraction_cursor(psql_ip):
     # The parent holds locks during these short transactions.
-    with closing(_connect(psql_ip, connect_timeout=15)) as db, db, db.cursor() as cur:
+    with closing(connect(psql_ip, connect_timeout=15)) as db, db, db.cursor() as cur:
         cur.execute("SET LOCAL statement_timeout = '30s'")
         yield cur
 
@@ -149,7 +149,7 @@ def check_connection(psql_ip):
     into its message. libpq's errors do not contain the password; of any other
     exception (e.g. a password that is not UTF-8) only the type is shown."""
     try:
-        dbh = _connect(psql_ip)
+        dbh = connect(psql_ip)
         dbh.close()
         return 0
     except Exception as e:

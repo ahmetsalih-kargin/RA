@@ -1,9 +1,15 @@
-"""sources/extractor/extractor.py: temp-dir cleanup and psql_check failure."""
+"""sources/extractor/extractor.py: what is extracted from an image, and how it ends when something fails."""
 
+import gzip
 import importlib.util
+import io
 import os
+import shutil
+import struct
 import subprocess
 import sys
+import tarfile
+import types
 
 import pytest
 
@@ -98,7 +104,6 @@ def test_binwalk_refuses_root(ext, monkeypatch):
 
 @pytest.mark.linux
 def test_offline_filter_applies_to_child_process(ext):
-    import subprocess
     pytest.importorskip("seccomp")
     program = r"""
 import runpy, subprocess, sys
@@ -350,7 +355,6 @@ def test_main_reports_the_quota_and_fails(ext, tmp_path, monkeypatch, capsys):
 
 @pytest.mark.linux
 def test_the_memory_limit_holds_for_the_worker_and_its_helpers(ext):
-    import subprocess
     allocate = "import sys; bytearray(int(sys.argv[1]) << 20)"
     program = """
 import runpy, subprocess, sys
@@ -374,8 +378,6 @@ class Scan:
     """binwalk.scan() stand-in: plays a plugin, which hides every exception."""
 
     def __init__(self, ext, monkeypatch, work=lambda: None, errors=()):
-        import types
-
         def scan(*args, **kwargs):
             try:
                 work()
@@ -440,7 +442,6 @@ def test_a_memory_error_kept_by_binwalk_is_noticed(ext, tmp_path, monkeypatch, e
     (False, 60, 60, False)])        # we were that large when we started it: it need not have used anything
 def test_a_helper_that_runs_out_of_memory_is_noticed(ext, tmp_path, monkeypatch, succeeded, used, own, noticed):
     import resource
-    import types
     from binwalk.modules.extractor import Extractor as utilities
     monkeypatch.setattr(utilities, "execute", lambda self: (succeeded, "7z"))
     monkeypatch.setattr(resource, "getrusage", lambda who: types.SimpleNamespace(
@@ -530,7 +531,6 @@ def test_the_pipeline_knows_the_exit_code_of_the_memory_limit(ext):
 
 @pytest.mark.linux
 def test_worker_and_helpers_write_only_to_workspace(ext, tmp_path):
-    import subprocess
     pytest.importorskip("seccomp")
     try:
         abi = ext.landlock_abi()                 # the probe restrict_worker_writes uses
@@ -588,15 +588,12 @@ def make_tree(root):
 
 
 def members(path):
-    import tarfile
     with tarfile.open(path) as tar:
         return [(m.name, m.type, m.mode, m.linkname, m.size) for m in tar.getmembers()]
 
 
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="the unprivileged path")
 def test_archive_rootfs_unprivileged_keeps_modes_and_reads_unreadable_entries(ext, tmp_path):
-    import shutil
-    import tarfile
     root = str(tmp_path / "root")
     make_tree(root)
     try:
@@ -606,8 +603,6 @@ def test_archive_rootfs_unprivileged_keeps_modes_and_reads_unreadable_entries(ex
 
 
 def check_archive(ext, tmp_path, root):
-    import shutil
-    import tarfile
     got = ext.archive_rootfs(str(tmp_path / "12"), root)
     assert got == str(tmp_path / "12.tar.gz")
     m = {name: (typ, mode, link, size) for name, typ, mode, link, size in members(got)}
@@ -741,3 +736,243 @@ def test_batch_skips_output_inside_input_and_links(ext, tmp_path):
     extractor._extract_item = seen.append
     extractor.extract()
     assert seen == [str(image)]
+
+
+# ------------------------------- what is found in an image (the real binwalk)
+
+unprivileged = pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="the extractor refuses to run as root")
+
+KERNEL = b"\0" * 100 + b"Linux version 2.6.36 (root@build) #1 Mon Jan 1 00:00:00 UTC 2018\n" + b"\0" * 200
+ROOTFS = {"bin/sh": b"shell", "etc/passwd": b"root::0:0", "lib/libc.so.0": b"libc", "usr/file": b"x"}
+
+
+def tar(files, links=()):
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as t:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+        for name, target in links:
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = tarfile.SYMTYPE, str(target)
+            t.addfile(info)
+    return out.getvalue()
+
+
+def packed(data):
+    """A gzip file. The zeros in front keep deflate from storing the data as it is: binwalk
+    would find a signature inside it without unpacking."""
+    return gzip.compress(b"\0" * 4096 + data, mtime=0)
+
+
+def uimage(data, size=None):
+    """A Linux kernel for MIPS behind a uImage header that says `size`."""
+    return struct.pack(">IIIIIIIBBBB32s", 0x27051956, 0, 0x5f000000, len(data) if size is None else size,
+                       0x80000000, 0x80000000, 0, 5, 5, 2, 0, b"kernel") + data
+
+
+def trx(*parts):
+    """A TRX image; its header has the offsets of up to three parts."""
+    offsets = [28 + sum(map(len, parts[:i])) if i < len(parts) else 0 for i in range(3)]
+    body = b"".join(parts)
+    return struct.pack("<4sIIHHIII", b"HDR0", 28 + len(body), 0, 0, 1, *offsets) + body
+
+
+@pytest.fixture
+def extracted(ext, tmp_path, monkeypatch, capsys):
+    """extracted(image) -> (kernel, {name: content} of the root filesystem), None for what was not found"""
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(ext.tempfile, "tempdir", str(temp))
+
+    def run(image, name="fw.bin", version_file=None):
+        (tmp_path / name).write_bytes(image)
+        out = tmp_path / "out"
+        extractor = ext.Extractor(str(tmp_path / name), str(out), numproc=False)
+        extractor.version_file = version_file
+        extractor.extract()
+        assert "ERROR" not in capsys.readouterr().out and os.listdir(temp) == []
+        found = {"kernel": None, "tar.gz": None}
+        for path in out.iterdir():
+            tag, suffix = path.name[:len(name) + 33], path.name[len(name) + 34:]
+            assert tag == name + "_" + ext.Extractor.io_md5(str(tmp_path / name))
+            found[suffix] = path
+        rootfs = found["tar.gz"]
+        if rootfs:
+            with tarfile.open(rootfs) as t:
+                rootfs = {m.name[2:]: t.extractfile(m).read() for m in t if m.isfile()}
+        return found["kernel"] and found["kernel"].read_bytes(), rootfs
+    return run
+
+
+@unprivileged
+def test_the_kernel_of_a_uimage_can_end_with_the_file(extracted):
+    assert extracted(uimage(KERNEL)) == (KERNEL, None)
+
+
+@unprivileged
+def test_a_uimage_that_is_longer_than_the_file_is_not_cut_out(extracted):
+    """The whole file is the kernel then, as for every other file with the version string."""
+    image = uimage(KERNEL, len(KERNEL) + 1)
+    assert extracted(image) == (image, None)
+
+
+@unprivileged
+def test_a_uimage_with_the_root_filesystem_behind_it(extracted):
+    assert extracted(uimage(KERNEL).ljust(4096, b"\0") + tar(ROOTFS)) == (KERNEL, ROOTFS)
+
+
+@unprivileged
+def test_both_parts_of_a_trx_image_are_found(extracted):
+    assert extracted(trx(KERNEL, packed(tar(ROOTFS)))) == (KERNEL, ROOTFS)
+
+
+@unprivileged
+@pytest.mark.characterization
+def test_trx_with_a_loader(extracted):
+    """The offsets of a TRX header count from its start, but the length of the header is added to
+    the one of the third part: the second part gets 28 bytes too many. The root filesystem is
+    still found, by unpacking the whole file."""
+    rootfs = packed(tar(ROOTFS))
+    assert extracted(trx(b"loader" * 10, KERNEL, rootfs)) == (KERNEL + rootfs[:28], ROOTFS)
+
+
+@unprivileged
+def test_a_kernel_without_a_header(extracted, tmp_path):
+    assert extracted(KERNEL, version_file=str(tmp_path / "version")) == (KERNEL, None)
+    assert (tmp_path / "version").read_text() == "Linux kernel version 2.6.36"
+
+
+@unprivileged
+def test_the_kernel_of_another_system_is_no_kernel(extracted):
+    assert extracted(b"\0" * 20 + b"WIND version 2.6\0" + b"\0" * 50) == (None, None)
+
+
+@unprivileged
+def test_an_archive_that_is_no_root_filesystem(extracted):
+    assert extracted(tar({"doc/a": b"a", "bin/b": b"b"})) == (None, None)
+
+
+@unprivileged
+@pytest.mark.parametrize("layers, found", [(0, True), (3, True), (4, False)])
+def test_archives_are_unpacked_up_to_a_depth(ext, extracted, layers, found):
+    assert ext.ExtractionItem.RECURSION_DEPTH == 3
+    image = tar(ROOTFS)
+    for _ in range(layers):
+        image = packed(image)
+    assert extracted(image) == (None, ROOTFS if found else None)
+
+
+@unprivileged
+def test_a_link_in_an_archive_does_not_lead_to_a_file_of_the_host(extracted, tmp_path):
+    (tmp_path / "host").mkdir()
+    (tmp_path / "host" / "vmlinuz").write_bytes(KERNEL)
+    links = [("file", tmp_path / "host" / "vmlinuz"), ("sub/folder", tmp_path / "host")]
+    assert extracted(tar({"readme": b"text"}, links)) == (None, None)
+    assert extracted(tar({"readme": b"text", "vmlinuz": KERNEL}, links)) == (KERNEL, None)
+
+
+@unprivileged
+def test_without_an_output_directory_the_parts_are_only_looked_for(ext, tmp_path, monkeypatch):
+    fw = tmp_path / "fw.bin"
+    fw.write_bytes(trx(KERNEL, packed(tar(ROOTFS))))
+    monkeypatch.chdir(tmp_path)
+    extractor = ext.Extractor(str(fw), None, numproc=False)
+    extractor.extract()
+    assert (extractor.do_kernel, extractor.do_rootfs) == (False, False) and os.listdir(tmp_path) == ["fw.bin"]
+
+
+# ------------------------------- the parts of it, without binwalk
+
+FILES = {                       # name -> (content, whether binwalk gets it)
+    "fw.bin": (KERNEL, True),
+    "manual.pdf": (b"%PDF-1.4\n%\xe2\xe3\n" + KERNEL, False),
+    "readme": (b"Linux version 2.6.36\n", False),
+    "busybox": (b"\x7fELF\1\1\1".ljust(16, b"\0") + struct.pack("<HHI", 2, 8, 1).ljust(36, b"\0"), False),
+    "flat": (b"bFLT\0\0\0\4" + b"\0" * 60, False),               # MIME type application/octet-stream
+    "libc.so.0": (KERNEL, False), "libc.so": (KERNEL, False), "app.dmg": (KERNEL, False),
+    "libc.so.1": (KERNEL, True),
+}
+
+
+@pytest.mark.parametrize("name", FILES)
+def test_files_that_are_not_scanned(ext, tmp_path, monkeypatch, name):
+    data, scanned = FILES[name]
+    calls = []
+    monkeypatch.setattr(ext, "binwalk_args", lambda: [])
+    monkeypatch.setattr(ext.binwalk, "scan", lambda path, *args, **kwargs: calls.append(path) or [])
+    (tmp_path / name).write_bytes(data)
+    ext.Extractor(str(tmp_path / name), str(tmp_path / "out"), numproc=False).extract()
+    assert calls == ([str(tmp_path / name)] if scanned else [])
+
+
+UIMAGE = "uImage header, header size: 64 bytes, image size: %d bytes, OS: Linux, image type: %s, compression type: none"
+TRX = "TRX firmware header, header size: 28 bytes, loader offset: 0x1C, linux kernel offset: 0x%X, rootfs offset: 0x%X"
+LENGTHS = "firmware header, kernel offset: 0x%X, kernel length: 0x%X, rootfs offset: 0x%X, rootfs length: 0x%X"
+
+
+@pytest.mark.parametrize("offset, desc, parts", [
+    (0, UIMAGE % (936, "OS Kernel Image"), [(64, 936)]),
+    (100, UIMAGE % (836, "OS Kernel Image"), [(164, 836)]),
+    (100, UIMAGE % (837, "OS Kernel Image"), []),
+    (0, UIMAGE % (0, "OS Kernel Image"), []),
+    (0, UIMAGE % (100, "RAMDisk Image"), []),
+    (0, TRX % (400, 0), [(400, 600), (28, 372)]),                   # two parts, their names are swapped
+    (100, TRX % (400, 0), [(500, 500), (128, 372)]),
+    (0, TRX % (1000, 0), []), (0, TRX % (2000, 0), []),
+    (0, TRX % (100, 972), []), (0, TRX % (100, 971), [(100, 899), (999, 1)]),
+    (0, LENGTHS % (100, 200, 300, 700), [(100, 200), (300, 700)]),
+    (0, LENGTHS % (100, 200, 300, 701), []),
+    (0, LENGTHS % (900, 100, 300, 600), [(900, 100), (300, 600)]),
+    (0, LENGTHS % (900, 101, 300, 600), []),
+    # the numbers of a TP-Link header are decimal in binwalk's description, but read as hexadecimal ones
+    pytest.param(0, "TP-Link firmware header, kernel offset: 100, kernel length: 200, rootfs offset: 300, "
+                 "rootfs length: 90", [(0x100, 0x200), (0x300, 0x90)], marks=pytest.mark.characterization),
+])
+def test_the_parts_that_a_header_tells(ext, tmp_path, monkeypatch, offset, desc, parts):
+    fw = tmp_path / "fw.bin"
+    fw.write_bytes(bytes(i % 251 for i in range(1000)))
+    item = ext.ExtractionItem(ext.Extractor(str(fw), str(tmp_path / "out"), numproc=False), str(fw), 0)
+    item.temp = str(tmp_path / "temp")
+    os.mkdir(item.temp)
+    seen = []
+
+    def extract(self):
+        with open(self.item, "rb") as f:
+            seen.append((f.read(), self.depth, self.tag))
+    monkeypatch.setattr(ext.ExtractionItem, "extract", extract)
+    module = types.SimpleNamespace(extractor=types.SimpleNamespace(directory=None))
+    item._check_firmware(module, types.SimpleNamespace(description=desc, offset=offset))
+    assert seen == [(fw.read_bytes()[start:start + size], 0, item.tag) for start, size in parts]
+
+
+def test_the_file_with_the_original_name_comes_first(ext, tmp_path, monkeypatch):
+    item = make_item(ext, tmp_path)
+    for name in ("sub/z", "ccc", "bb", "a", "aa"):
+        (tmp_path / "x" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "x" / name).write_bytes(name.encode())
+    seen = []
+    monkeypatch.setattr(ext.ExtractionItem, "extract",
+                        lambda self: seen.append((os.path.relpath(self.item, tmp_path / "x"), self.depth, self.tag)))
+    module = types.SimpleNamespace(extractor=types.SimpleNamespace(directory=str(tmp_path / "x")))
+    for desc, names in (('gzip compressed data, has original file name: "ccc", from Unix', ["ccc", "a", "aa", "bb", "sub/z"]),
+                        ("gzip compressed data", ["a", "aa", "bb", "ccc", "sub/z"]),
+                        ("Linux kernel version 2.6.36", [])):
+        assert item._check_recursive(module, types.SimpleNamespace(description=desc)) is False
+        assert seen == [(name, 1, item.tag) for name in names]
+        seen.clear()
+
+
+def test_io_dd_copies_exactly_the_part(ext, tmp_path):
+    data = os.urandom((2 << 20) + 100)
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(data)
+    for offset, size in ((0, len(data)), (7, 1 << 20), (99, (1 << 20) + 1), (len(data) - 1, 1)):
+        ext.Extractor.io_dd(str(source), offset, size, str(target))
+        assert target.read_bytes() == data[offset:offset + size]
+    with pytest.raises(EOFError):
+        ext.Extractor.io_dd(str(source), 1, len(data), str(target))
+    target.unlink()
+    ext.Extractor.io_dd(str(source), 0, 0, str(target))
+    assert not target.exists()

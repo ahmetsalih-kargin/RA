@@ -54,7 +54,7 @@ if not __package__:
     sys.path[:] = [p for p in sys.path if os.path.abspath(p or os.getcwd()) not in (_HERE, os.getcwd())]
     sys.path.append(os.path.dirname(_HERE))
 
-from firmae import config  # noqa: E402
+from firmae import config, settings  # noqa: E402
 from firmae.errors import FirmAEError  # noqa: E402
 from scripts import imagepath  # noqa: E402
 from scripts.procgroup import raise_on_sigterm  # noqa: E402
@@ -123,7 +123,7 @@ GUEST_SCRIPTS = ("preInit.sh", "network.sh", "run_service.sh")
 
 # libhwmock (opt-in): FIRMAE_HWMOCK=1 in the environment installs the preload
 # library, its table and the init wrapper into /firmadyne/ (makeNetwork.py then
-# boots through the wrapper; decision table there, at HWMOCK_ENV). Unset, ""
+# boots through the wrapper; decision table there, at HWMOCK_INIT). Unset, ""
 # or "0": nothing of it is installed, the image is what it always was.
 HWMOCK_ENV = "FIRMAE_HWMOCK"
 HWMOCK_CONF_ENV = "FIRMAE_HWMOCK_CONF"
@@ -689,17 +689,11 @@ def setup_firmadyne(root, binaries_list, script_dir, firmae_etc, hwmock=None):
 # ---------------------------------------------------------------- libhwmock (opt-in)
 
 def hwmock_enabled(environ=None):
-    """FIRMAE_HWMOCK: unset, "" or "0" -> False, "1" -> True, anything else is
-    an error (same rule as hwmockEnabled in scripts/makeNetwork.py)."""
-    value = (os.environ if environ is None else environ).get(HWMOCK_ENV)
-    if value is None or value in ("", "0"):
-        return False
-    if value == "1":
-        return True
-    raise ImageError("Error: %s must be 0 or 1, not %r" % (HWMOCK_ENV, value[:40]))
-
-
-_HWMOCK_BLANKS = (" ", "\t", "\r")       # is_space() of the library: '\r' is a blank
+    """settings.hwmock_enabled(); a bad value is an ImageError here."""
+    try:
+        return settings.hwmock_enabled(environ)
+    except ValueError as e:
+        raise ImageError("Error: %s" % e) from None
 
 
 def _hwmock_fields(line):

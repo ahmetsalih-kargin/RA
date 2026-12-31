@@ -15,7 +15,6 @@ Makefile            text eol=lf
 *.h                 text eol=lf
 database/schema     text eol=lf
 analyses/routersploit_patch text eol=lf
-analyses/fuzzer/hnap_pair   text eol=lf
 examples/*.list     text eol=lf
 pytest.ini          text eol=lf
 

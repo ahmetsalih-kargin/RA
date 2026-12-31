@@ -13,11 +13,13 @@ removed. Member names are never used as paths.
 """
 
 import os
-import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+
+if not __package__:     # started as a file: see scripts/makeNetwork.py
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 
 archMap = {
     "MIPS64": "mips64",
@@ -135,9 +137,12 @@ def write_file_list(iid, names):
 
 
 def record(iid, archend, filetype, psql_ip):
-    import psycopg2
-    dbh = psycopg2.connect(database="firmware", user="firmadyne", password=os.environ.get("FIRMAE_DB_PASSWORD", "firmadyne"), host=psql_ip,
-                           port=os.environ.get("FIRMAE_DB_PORT") or None)  # unset: libpq default (PGPORT, else 5432)
+    # imported here: the detection itself needs no database module
+    try:  # run as ./scripts/getArch.py
+        from util import connect
+    except ImportError:  # imported as scripts.getArch (tests), or python3 -I
+        from scripts.util import connect
+    dbh = connect(psql_ip)
     try:
         cur = dbh.cursor()
         cur.execute("UPDATE image SET arch = %s WHERE id = %s;", (archend, int(iid)))

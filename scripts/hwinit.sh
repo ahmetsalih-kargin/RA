@@ -2,7 +2,7 @@
 # FirmAE libhwmock init wrapper (/firmadyne/hwinit.sh, installed by
 # firmae/image.py only with FIRMAE_HWMOCK=1). The kernel starts it as PID 1
 # through init=/firmadyne/hwinit.sh (scripts/makeNetwork.py, decision table at
-# HWMOCK_ENV). It
+# HWMOCK_INIT). It
 #   * appends /firmadyne/libhwmock.so to LD_PRELOAD (the FirmAE kernel gives
 #     PID 1 LD_PRELOAD=/firmadyne/libnvram*.so; that stays first); every
 #     process of the guest inherits it (the library also puts itself back

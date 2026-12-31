@@ -403,7 +403,7 @@ class TestAnalysesAll:
 
     def _run(self, w, tmp_path, brand="netgear"):
         env = dict(os.environ, PATH="%s/bin:%s" % (tmp_path, os.environ["PATH"]))
-        res = subprocess.run(["bash", "analyses_all.sh", "5", brand, "192.0.2.1", "x"],
+        res = subprocess.run(["bash", "analyses_all.sh", "5", brand, "192.0.2.1"],
                              cwd=w, env=env, capture_output=True, text=True)
         log = tmp_path / "scratch" / "5" / "analysis_log"
         return res, log

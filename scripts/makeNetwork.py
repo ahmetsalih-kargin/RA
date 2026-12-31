@@ -11,12 +11,20 @@ import os
 import time
 import subprocess
 
+if not __package__:
+    # Started as a file: Python puts scripts/ on sys.path (python3 -I not even that),
+    # but firmae/ is next to it. Last, so that it can never shadow the standard
+    # library; realpath, as Python itself resolves a link to this file.
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
 try:  # run as ./scripts/makeNetwork.py
     from imagepath import resolve_in_root
     from procgroup import raise_on_sigterm, run_with_timeout
-except ImportError:  # imported as scripts.makeNetwork (tests)
+except ImportError:  # imported as scripts.makeNetwork (tests), or python3 -I
     from scripts.imagepath import resolve_in_root
     from scripts.procgroup import raise_on_sigterm, run_with_timeout
+from firmae import settings
+from firmae.guestaddr import unusable_guest_ip_reason
 
 debug = 0
 SCRATCHDIR = ""
@@ -45,10 +53,9 @@ IPV4_RE = re.compile(r"^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
 QEMU_INIT_RE = re.compile(r"^(rd)?init=/[A-Za-z0-9_./-]+\Z")
 NETWORK_TYPES = ("None", "normal", "reload", "bridge", "bridgereload", "default")
 MAX_VLAN_ID = 4094
-MAX_U32 = 0xFFFFFFFF
 # The guest can make the serial log (and its init script) arbitrarily large.
 MAX_READ = 64 * 1024 * 1024
-# QEMU attaches at most 4 NICs (interfaceNum in qemuNetworkConfig); more
+# QEMU attaches at most 4 NICs (interfaceNum in nicLayout); more
 # networks would only create unused TAP devices and ip.N files.
 MAX_NETWORKS = 4
 MAX_INTERFACES = 64     # parsed "interface with address" records, before filtering
@@ -70,7 +77,7 @@ EPHEMERAL_PORT_MIN = 32768
 # User network: host side of the hostfwd rules. Loopback only, chosen per
 # image in this range. It must not overlap the placeholder NIC sockets
 # (placeholderPort(): 20000 .. 59999) nor the ephemeral range. The same range
-# is checked in scripts/check_emulation.sh (HOSTFWD_PORT_MIN/MAX).
+# is checked in scripts/emulate.sh, scripts/hostfwd_check.sh and firmae/hostfwd.py.
 HOSTFWD_PORT_MIN = 10000
 HOSTFWD_PORT_MAX = 19999
 # one block of host ports per image (80, 443 and MAX_FORWARD_PORTS extras fit),
@@ -82,7 +89,6 @@ INFER_DEFAULT_TIMEOUT = 600   # seconds for scripts/inferDefault.py
 # USAGE, invalid FIRMAE_QEMU_* value; PRIVILEGE, no firmae-qemu account or limits
 QEMU_REFUSED = (2, 3)
 MAX_WARNINGS = 5        # per parser call, so a flood of bad lines cannot flood the log
-_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 
 
 # ---------------------------------------------------------------------------
@@ -125,12 +131,10 @@ _THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 # target that is the wrapper itself (a loop).
 # ---------------------------------------------------------------------------
 
-HWMOCK_ENV = "FIRMAE_HWMOCK"
 HWMOCK_WRAPPER = "/firmadyne/hwinit.sh"
 HWMOCK_INIT = "init=" + HWMOCK_WRAPPER
 HWMOCK_TARGET_FILE = "hwinit.target"     # /firmadyne/hwinit.target: one line, "" = default order
 HWMOCK_IMAGE_FILES = ("hwinit.sh", "libhwmock.so", "hwmock.conf")
-KERNEL_DEFAULT_INITS = ("/sbin/init", "/etc/init", "/bin/init", "/bin/sh")
 # scratch/<IID>/hwmock_enabled: host-side evidence that this image's emulations
 # boot through the wrapper. firmae.hwprofile counts [hwmock] serial records
 # only when it is there (firmae.hwserial.HWMOCK_MARKER, same name): a guest
@@ -144,14 +148,11 @@ class HwmockError(RuntimeError):
 
 
 def hwmockEnabled(environ=None):
-    """FIRMAE_HWMOCK of the environment: unset, "" or "0" -> False, "1" ->
-    True, anything else -> HwmockError (same rule as firmae/image.py)."""
-    value = (os.environ if environ is None else environ).get(HWMOCK_ENV)
-    if value is None or value in ("", "0"):
-        return False
-    if value == "1":
-        return True
-    raise HwmockError("%s must be 0 or 1, not %r" % (HWMOCK_ENV, value[:40]))
+    """settings.hwmock_enabled(); a bad value is a HwmockError here."""
+    try:
+        return settings.hwmock_enabled(environ)
+    except ValueError as e:
+        raise HwmockError(str(e)) from None
 
 
 def hwmockInit(qemuInitValue):
@@ -208,33 +209,11 @@ def isIpv4(ip):
     return isinstance(ip, str) and IPV4_RE.match(ip) is not None
 
 
-# Guest addresses come from the guest's serial log. The host probes them as
-# root (check.py: curl, ping) and emulate.sh puts the derived host address on
-# a TAP device and routes the guest address there, so an address that names
-# the host itself or no single host must never get that far. One definition,
-# mirrored by firmae/check.py (usable_guest_ip) and scripts/emulate.sh
-# (emu_guest_ipv4); tests/unit/test_network_parse.py checks that all three agree.
 def unusableGuestIpReason(ip):
-    """None if `ip` (dotted quad) is an acceptable guest IPv4 address (private
-    or public unicast), else why not: loopback (127/8), unspecified or "this
-    network" (0/8), multicast (224/4), link-local (169.254/16), reserved
-    (240/4) or the limited broadcast 255.255.255.255."""
+    """None if `ip` (dotted quad) is an acceptable guest IPv4 address, else why not."""
     if not isIpv4(ip):
         return "not an IPv4 address"
-    a = ipaddress.IPv4Address(ip)
-    if a == ipaddress.IPv4Address("255.255.255.255"):
-        return "limited broadcast"
-    if a.is_loopback:
-        return "loopback"
-    if a.is_unspecified or a in _THIS_NETWORK:
-        return "unspecified / this network (0.0.0.0/8)"
-    if a.is_multicast:
-        return "multicast"
-    if a.is_link_local:
-        return "link-local"
-    if a.is_reserved:
-        return "reserved"
-    return None
+    return unusable_guest_ip_reason(ipaddress.IPv4Address(ip))
 
 
 def isGuestIpv4(ip):
@@ -835,76 +814,17 @@ def removeStateFile(path):
         os.unlink(path)
 
 
-def _nicDevice(arch):
-    return "virtio-net-device" if arch == "arm" else "e1000"
-
-
-def nicArgs(arch, i, nic, hostfwd=()):
-    """QEMU arguments of NIC i as scripts/emulate.sh builds them. nic is a
-    record of nicLayout(); hostfwd the rules of a ("user", True) NIC.
-    ${TAPDEV_<j>} stands for the TAP device of network j (its name:
-    tap_prefix in firmae.config, then j)."""
-    kind = nic[0]
-    head = "-device %s,netdev=net%d -netdev " % (_nicDevice(arch), i)
-    if kind == "socket":
-        return head + "socket,id=net%d,listen=127.0.0.1:%d" % (i, nic[1])
-    if kind == "tap":
-        return head + "tap,id=net%d,ifname=${TAPDEV_%d},script=no,downscript=no" % (i, nic[1])
-    # user network dhcp server
-    # ICMP cannot be forwarded; check_emulation.sh probes the web ports.
-    # restrict=on: the guest cannot reach the host or the outside world
-    # (explicit hostfwd rules are not affected); forwards listen on
-    # loopback only, so the emulated web UI is not exposed to the LAN.
-    # Host ports: chooseHostPorts() (free, per image), not the guest port
-    # numbers. No rules (another NIC carries the forwards: one host port can
-    # be forwarded only once) gives restrict=on alone.
-    fwd = "".join(",hostfwd=%s:127.0.0.1:%d-:%d" % (proto, hostPort, guestPort)
-                  for (proto, guestPort, hostPort) in (hostfwd if nic[1] else ()))
-    return head + "user,id=net%d,restrict=on%s" % (i, fwd)
-
-
-def renderNics(arch, nics, hostfwd):
-    """The QEMU network arguments of a NIC layout, as one string."""
-    return " ".join(nicArgs(arch, i, nic, hostfwd) for i, nic in enumerate(nics))
-
-
-def qemuArchNetworkConfig(i, tap_num, arch, n, isUserNetwork, ports, iid=0, hostfwd=None):
-    """QEMU arguments of NIC i carrying network n (None: placeholder socket).
-    User network: hostfwd are its rules, None lets chooseHostPorts() pick them."""
-    if not n:
-        return nicArgs(arch, i, ("socket", placeholderPort(iid, i)))
-    if isUserNetwork:
-        if hostfwd is None:
-            hostfwd = chooseHostPorts(iid, ports)
-        return nicArgs(arch, i, ("user", bool(hostfwd)), hostfwd)
-    return nicArgs(arch, i, ("tap", tap_num))
-
-
-def qemuNetworkConfig(arch, network, isUserNetwork, ports, iid=0, hostfwd=None):
-    return qemuNetworkConfigAndHostfwd(arch, network, isUserNetwork, ports, iid, hostfwd)[0]
-
-
-def qemuNetworkConfigAndHostfwd(arch, network, isUserNetwork, ports, iid=0, hostfwd=None):
-    """(QEMU network arguments, hostfwd rules that are really in them). The
-    second value is what scratch/<IID>/hostfwd must record -- [] when no rule
-    made it into the arguments (TAP mode, or no user NIC placed)."""
-    nics, placed = nicLayout(arch, network, isUserNetwork, ports, iid, hostfwd)
-    return renderNics(arch, nics, placed), placed
-
-
-def nicLayout(arch, network, isUserNetwork, ports, iid=0, hostfwd=None):
+def nicLayout(arch, network, isUserNetwork, ports, iid, hostfwd):
     """(NICs, hostfwd rules that are really placed). NICs: one record per QEMU
     NIC, in order -- ("tap", j) for network j in TAP mode, ("user", carries
-    the rules) in user mode, ("socket", loopback port) for a placeholder."""
+    the rules) in user mode, ("socket", loopback port) for a placeholder.
+    hostfwd: the rules of chooseHostPorts() (user network only)."""
     interfaceNum = 4
     if arch == "arm" and checkVariable("FIRMAE_NET"):
         interfaceNum = 1
 
     if isUserNetwork:
-        if hostfwd is None:
-            hostfwd = chooseHostPorts(iid, ports, warn=True)
-        else:
-            forwardPorts(ports, warn=True)      # only to report a truncation once
+        forwardPorts(ports, warn=True)      # only to report a truncation once
 
     # 1. place the networks on the NICs: slots[i] = (tap_num, network or None)
     slots = []
@@ -1283,13 +1203,6 @@ def qemuCmdAndHostfwd(
     return emulationText(spec), list(spec["hostfwd"])
 
 
-def emulationQemuNetwork(text):
-    """QEMU network arguments that emulate.sh builds from an emulation.conf
-    text (for tests and log messages)."""
-    spec = parseEmulation(text)
-    return renderNics(spec["arch"], spec["nics"], spec["hostfwd"])
-
-
 def getNetworkList(data, ifacesWithIps, macChanges):
     global debug
     networkList = []
@@ -1429,7 +1342,7 @@ def inferNetwork(iid, arch, endianness, init):
             out.close()
 
         # FIRMAE_HWMOCK=1: boot through /firmadyne/hwinit.sh, which execs the
-        # init chosen above (decision table at HWMOCK_ENV). The value replaces
+        # init chosen above (decision table at HWMOCK_INIT). The value replaces
         # qemuInitValue for the initial AND the final emulation.
         if hwmockEnabled():
             checkHwmockImage(targetDir)
@@ -1620,7 +1533,7 @@ def limitInits(inits):
     return inits[:MAX_INIT_CANDIDATES] + inits[-1:]
 
 
-def process(iid, arch, endianness, makeQemuCmd=False, outfile=None):
+def process(iid, arch, endianness, outfile):
     success = False
 
     global SCRIPTDIR
@@ -1767,7 +1680,6 @@ def getWorkDir():
 
 
 def main():
-    makeQemuCmd = False
     iid = None
     outfile = None
     arch = None
@@ -1780,13 +1692,11 @@ def main():
     global SCRIPTDIR
     SCRATCHDIR = workDir + "/scratch"
     SCRIPTDIR = workDir + "/scripts"
-    (opts, argv) = getopt.getopt(sys.argv[1:], "i:a:oqd")
+    (opts, argv) = getopt.getopt(sys.argv[1:], "i:a:od")
     for (k, v) in opts:
         if k == "-d":
             global debug
             debug += 1
-        if k == "-q":  # accepted for compatibility (pipeline.py passes it); no effect
-            makeQemuCmd = True
         if k == "-i":
             iid = int(v)
         if k == "-o":
@@ -1808,7 +1718,7 @@ def main():
         outfile = """%s/%i/run.sh""" % (SCRATCHDIR, iid)
     if debug:
         print("processing %i" % iid)
-    process(iid, arch, endianness, makeQemuCmd, outfile)
+    process(iid, arch, endianness, outfile)
 
 
 if __name__ == "__main__":

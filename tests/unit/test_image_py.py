@@ -864,25 +864,12 @@ def test_setup_block_produces_what_the_old_block_produced(world, tmp_path, etc, 
     assert new == old
 
 
-@pytest.mark.characterization
-def test_old_block_wrote_through_a_symlink_inferfile_can_create(world, tmp_path):
-    """inferFile.sh, run chroot'ed, turns a kernel `init=/firmadyne/console`
-    string into `ln -s /bin/<a binary> /firmadyne/console` (inferFile.sh:33-41:
-    the path does not exist yet, so a binary mentioning "console" is linked
-    there). The old host-side `cp` followed that absolute link on the HOST.
-    Here the link points straight at a host file of the test."""
-    img = _fake_image(tmp_path, "old")
-    os.symlink(str(world.host / "victim"), str(img / "firmadyne/console"))
-    res = _run_old(world, img)
-    assert res.returncode == 0, res.stderr
-    assert (world.host / "victim").read_bytes() == (world.bin / "console").read_bytes()   # host file overwritten
-    assert _mode(world.host / "victim") & 0o111                                           # and made executable
-    assert os.path.islink(str(img / "firmadyne/console"))
-
-
 @pytest.mark.parametrize("name", ["console", "busybox", "libnvram.so", "preInit.sh", "network.sh",
                                   "run_service.sh", "debug.sh", "ttyS1"])
-def test_new_block_replaces_such_symlinks(world, tmp_path, name):
+def test_setup_replaces_a_symlink_in_the_place_of_a_file(world, tmp_path, name):
+    """inferFile.sh, run chroot'ed, turns a kernel `init=/firmadyne/console`
+    string into `ln -s /bin/<a binary> /firmadyne/console`: writing through that
+    absolute link would hit the HOST's file."""
     img = _fake_image(tmp_path, "new")
     os.symlink(str(world.host / "victim"), str(img / "firmadyne" / name))
     _run_new(world, img, etc=False)              # with the sed edits too

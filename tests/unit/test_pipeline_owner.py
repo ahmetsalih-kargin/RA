@@ -375,6 +375,14 @@ def test_a_run_killed_at_any_step(project, as_user, monkeypatch):
     assert step > 10
 
 
+def mounted(project, monkeypatch, point):
+    """/proc/self/mountinfo has a mount at `point`."""
+    table = project / "mountinfo"
+    table.write_text("36 25 7:1 / %s rw - ext2 /dev/loop1 rw\n" % str(point).replace("t", "\\164"))
+    monkeypatch.setattr(pipeline, "open", lambda path, *a, **kw: open(
+        table if path == "/proc/self/mountinfo" else path, *a, **kw), raising=False)
+
+
 @pytest.mark.parametrize("what, said", [("mount", "image is mounted"), ("qemu", "its QEMU is running"),
                                         ("loop", "image.raw has a loop device")])
 def test_files_in_use_are_not_removed(project, as_user, monkeypatch, what, said):
@@ -383,10 +391,7 @@ def test_files_in_use_are_not_removed(project, as_user, monkeypatch, what, said)
     (work / "image.raw").write_text("disk")
     before = sorted(os.listdir(work))
     if what == "mount":
-        table = project / "mountinfo"
-        table.write_text("36 25 7:1 / %s/image rw - ext2 /dev/loop1 rw\n" % str(work).replace("t", "\\164"))
-        monkeypatch.setattr(pipeline, "open", lambda path, *a, **kw: open(
-            table if path == "/proc/self/mountinfo" else path, *a, **kw), raising=False)
+        mounted(project, monkeypatch, work / "image")
     elif what == "qemu":
         monkeypatch.setattr(pipeline.procutil, "qemu_pids", lambda *a: ["4242"])
     else:
@@ -398,6 +403,15 @@ def test_files_in_use_are_not_removed(project, as_user, monkeypatch, what, said)
     code, out, _ = run(project, firmware=fw(project, "new.zip"))
     assert code == ExitCode.INTERNAL and said in out and not aside(project)
     assert sorted(os.listdir(work)) == before and (project / "images" / (IID + ".tar.gz")).exists()
+
+
+def test_a_mount_of_an_image_whose_id_only_begins_the_same_is_not_ours(project, as_user, monkeypatch):
+    """scratch/10 is not in scratch/1."""
+    assert run(project, firmware=fw(project, "old.zip"))[0] == ExitCode.OK
+    mounted(project, monkeypatch, project / "scratch" / (IID + "0") / "image")
+    code, out, _ = run(project, firmware=fw(project, "new.zip"))
+    assert code == ExitCode.OK, out
+    assert len(aside(project)) == 1
 
 
 def test_the_owner_is_settled_under_the_image_lock_and_before_the_worker(project, as_user, monkeypatch):

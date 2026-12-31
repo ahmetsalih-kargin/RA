@@ -1,15 +1,13 @@
 """Finding and stopping the processes of one image (REFACTORING_PLAN 4.5).
 
-Python copies of qemu_pids / stop_qemu / wait_for_exit of firmae.config and of
-pid_running of scripts/hostfwd_check.sh. The Bash functions stay (run_mode.sh
-and the generated run.sh use them); tests/unit/test_check_py.py runs both
-copies on the same processes so they cannot drift apart.
+Python copies of qemu_pids / stop_qemu / wait_for_exit of firmae.config. The Bash
+functions stay (run_mode.sh and emulate.sh use them); tests/unit/test_check_py.py
+runs both copies of qemu_pids on the same processes so they cannot drift apart.
 
 Only /proc is read and only signals are sent; nothing here starts a process.
 """
 
 import os
-import re
 import signal
 import time
 
@@ -87,23 +85,6 @@ def qemu_pids(scratch_dir, iid, proc=PROC):
     except OSError:
         return []
     return [n for n in names if argv_is_qemu_of(read_cmdline(n, proc), image, iid)]
-
-
-def pid_running(pid, proc=PROC):
-    """pid_running of hostfwd_check.sh: the process exists and is not a zombie
-    (state after the last ') ' of /proc/<pid>/stat is not Z or X)."""
-    pid = str(pid)
-    if re.fullmatch(r"[0-9]+", pid) is None:
-        return False
-    try:
-        with open("%s/%s/stat" % (proc, pid), "rb") as f:
-            stat = f.read()
-    except OSError:
-        return False
-    stat = stat.rstrip(b"\n")
-    idx = stat.rfind(b") ")
-    rest = stat[idx + 2:] if idx >= 0 else stat
-    return bool(rest) and rest[:1] not in (b"Z", b"X")
 
 
 def _signal_all(pids, sig, kill=os.kill):

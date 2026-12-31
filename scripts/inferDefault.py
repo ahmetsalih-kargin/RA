@@ -61,8 +61,6 @@ def GetKeyList(IID, scratch="./scratch"):
             # length check first: int() refuses very long decimal strings
             keyLen = int(l[1].decode()) if len(l[1]) <= 9 else MAX_LOG_BYTES
             key = l[2][:keyLen]
-            # TODO: if you can parse null seperated key/value data in the binary, then remove equal character
-            # key = (i.split(b':')[1].strip())
             try:
                 key.decode()
             except UnicodeDecodeError:

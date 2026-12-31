@@ -6,6 +6,25 @@ All changes are relative to upstream `master` `653565b`. Step numbers refer to
 
 ## [Unreleased] — refactor/hardening
 
+### 30 Aralık 2026 — Kod temizliği ve testler
+
+Kullanılmayan kod kaldırıldı, birkaç yerde yinelenen kurallar tek yere toplandı ve testler genişletildi. `run.sh`, `docker-helper.py` ve panelin komutları ile ayarları aynı kaldı. [Test sonuçları](TEST_REPORT.md#30-aralık-2026--kod-temizliği-ve-testler)
+
+- **Davranış değişikliği (doğrudan çağrılan betikler).** Bu betikleri kendi betiklerinizden çağırıyorsanız çağrıları güncelleyin.
+  - `scripts/run_mode.sh` artık 8 değil 7 argüman alır: `<mode> <IID> <ARCH> <BRAND> <IP> <WEB_RESULT> <PING_RESULT>`. Sondaki veritabanı adresi kalktı. Başka sayıda argümanla 2 ile biter.
+  - `analyses/analyses_all.sh` artık 4 değil 3 argüman alır: `[iid] [brand] [target address]`. Sondaki veritabanı adresi kalktı. Başka sayıda argümanla 1 ile biter.
+  - `firmae.config` içindeki `check_network <IID> <IP>...` işlevinin sondaki debug argümanı kalktı. Eski bir çağrının sonundaki `true` veya `false` artık adres sayılır.
+  - `scripts/makeNetwork.py`, etkisi olmayan `-q` seçeneğini artık kabul etmez ve hata verir.
+  - `scripts/run.sh` kaldırıldı. Yerine `scripts/run.<mimari>.sh <IID>` çağırın. Projenin kök dizinindeki `run.sh` değişmedi.
+- **Kaldırılan kod.** Kullanılmayan veya yalnızca testlerin kullandığı yaklaşık 220 satır kaldırıldı. Bunlar arasında `analyses/fuzzer/hnap_pair`, `makeNetwork.py` içinde QEMU ağ argümanlarını üreten yedi işlev, `hostfwd_check.sh` içindeki `pid_running`, `hostfwd_emulation_state` ve `is_user_network`, `limits.describe`, `procutil.pid_running` ve `hwprofile.py` içindeki eski `hwserial` desteği var. QEMU'nun ağ argümanlarını önceden de `scripts/emulate.sh` kuruyordu.
+- **Tek yerdeki kurallar.** `FIRMAE_MAX_PARALLEL`, `FIRMAE_SLOT_TIMEOUT`, `FIRMAE_TIMEOUT_*` ve `FIRMAE_HWMOCK` değerlerinin kuralı yeni `firmae/settings.py` dosyasındadır. İşlem hattı, `makeNetwork.py`, `docker-helper.py` ve panel onu kullanır. Yoklanabilecek konuk adreslerinin kuralı yeni `firmae/guestaddr.py` dosyasındadır. `getArch.py` ve `tar2db.py` veritabanına `scripts/util.py` üzerinden bağlanır. Panelde `firmae.config` ayrıştırması ve günlük okuma birer işlevde toplandı.
+- **Panel, Windows.** Windows'ta çalışan panel dosyaları metin kipinde açıyordu. Bir günlük ilk `0x1A` baytında kesiliyordu. Dosyalar artık ikili kipte okunur.
+- **Testler.** Düz bir `python3 -m pytest` çağrısı artık testlerin çalışma sırasına bağlı olarak başarısız olmaz. Çıkarıcı, panel, Docker yardımcısı ve port denetimi için yeni testler eklendi, artık var olmayan kodu sınayan testler kaldırıldı.
+- **Bilinen hatalar, giderilmedi.** Yeni testler yazılırken çıkarıcıda eskiden beri var olan üç hata bulundu. Hepsi [açık listededir](REFACTORING_PLAN.md).
+  - Bir arşivin en üst düzeyinde, ana makinedeki dolu bir dizini gösteren sembolik bağ varsa (örneğin `tmp -> /tmp`) binwalk 2.3.4 hata verir ve o taramanın sonucu kaybolur.
+  - TP-Link başlığındaki ondalık sayılar onaltılık okunur. Çekirdek ve kök dosya sistemi bu başlıktan doğru kesilemez.
+  - Üç parçalı TRX imajında çekirdek 28 bayt uzun, kök dosya sistemi ilk 28 baytı eksik kesilir. Testte kök dosya sistemi, dosyanın tamamı açılırken yine bulundu.
+
 ### 26 Aralık 2026 — Orta ve düşük öncelikli bulgular (S39-S47)
 
 24-25 Aralık 2026 denetiminde açık kalan bulguların çoğu giderildi. Güvenlikle ilgili olanlar ve sınırları [SECURITY.md](SECURITY.md) içindedir. Hâlâ açık olanlar [REFACTORING_PLAN.md](REFACTORING_PLAN.md) içinde listelenir. [Test sonuçları](TEST_REPORT.md#26-aralık-2026--orta-ve-düşük-öncelikli-bulgular)

@@ -74,13 +74,13 @@ def test_unset_and_empty_mean_not_requested():
     assert limits.requested({}) == {}
     assert limits.requested({n: "" for n in limits.VARIABLES}) == {}
     assert limits.requested({"FIRMAE_QEMU_MEMMAX": "x", "FIRMAE_QEMU_": "y", "PATH": "/bin"}) == {}
-    assert limits.describe({}) == ""
+    assert limits.properties({}) == []
 
 
 def test_requested_keeps_a_fixed_order_and_only_what_is_set():
     env = {"FIRMAE_QEMU_TASKS_MAX": "64", "FIRMAE_QEMU_MEM_MAX": "2G", "FIRMAE_QEMU_CPU_QUOTA": ""}
     assert list(limits.requested(env).items()) == [("FIRMAE_QEMU_MEM_MAX", "2G"), ("FIRMAE_QEMU_TASKS_MAX", "64")]
-    assert limits.describe(env) == "MemoryMax=2G MemorySwapMax=0 TasksMax=64"
+    assert limits.properties(limits.requested(env)) == ["MemoryMax=2G", "MemorySwapMax=0", "TasksMax=64"]
 
 
 def test_requested_reads_os_environ_by_default(monkeypatch):

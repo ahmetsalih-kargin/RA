@@ -903,11 +903,6 @@ def scan_serial_logs(paths, *, deadline=None, hwmock=False):
     return result
 
 
-def scan_serial_log(path, *, deadline=None, hwmock=False):
-    """Scan a single serial log; same result shape as scan_serial_logs."""
-    return scan_serial_logs([path], deadline=deadline, hwmock=hwmock)
-
-
 def hwmock_marker_present(log_path):
     """True if the host's HWMOCK_MARKER is a regular file (not a symlink) in
     the directory of `log_path`."""

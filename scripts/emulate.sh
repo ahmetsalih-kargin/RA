@@ -100,8 +100,8 @@ emu_ipv4 () {
 }
 
 # emu_guest_ipv4 <value>: emu_ipv4, and an address the host may put on a TAP
-# device, route and probe -- isGuestIpv4 in makeNetwork.py, usable_guest_ip in
-# firmae/check.py: not 0.0.0.0/8, loopback 127/8, link-local 169.254/16,
+# device, route and probe -- the rule of firmae/guestaddr.py:
+# not 0.0.0.0/8, loopback 127/8, link-local 169.254/16,
 # multicast 224/4, reserved 240/4 or the broadcast 255.255.255.255
 emu_guest_ipv4 () {
     local o1 o2
@@ -116,7 +116,6 @@ emu_guest_ipv4 () {
 }
 
 EMU_SEEN=" "
-EMU_FORMAT=""
 EMU_ARCH=""
 EMU_ENDIAN=""
 NETWORK_TYPE=""
@@ -142,8 +141,7 @@ emu_record () {        # emu_record <line number> <key> <value>
     esac
     case "${key}" in
         FORMAT)
-            [ "${value}" = 1 ] || emu_die "unknown format '${value}'"
-            EMU_FORMAT=${value};;
+            [ "${value}" = 1 ] || emu_die "unknown format '${value}'";;
         IID)
             [ "${value}" = "${IID}" ] || emu_die "it is for image '${value}', not ${IID}";;
         ARCH)
@@ -279,14 +277,6 @@ QEMU=`get_qemu ${ARCHEND}`
 QEMU_MACHINE=`get_qemu_machine ${ARCHEND}`
 QEMU_ROOTFS=`get_qemu_disk ${ARCHEND}`
 
-# Opt-in cgroup v2 limits (FIRMAE_QEMU_MEM_MAX, FIRMAE_QEMU_CPU_QUOTA,
-# FIRMAE_QEMU_TASKS_MAX; firmae/limits.py): QEMU is started through
-# `systemd-run --scope ... --`, which puts its own PID into a new scope and then
-# execs QEMU -- same PID ($!), process group and parent. limits.py validates
-# the values, checks that systemd really enforces them and prints the prefix,
-# one word per line. Any failure stops here, before anything is touched: never
-# run unlimited when limits were asked for. None of the variables set (or all
-# empty): nothing is run and the QEMU command line is exactly what it was.
 # Match firmae.qemu.drop_guest_privileges. QEMU drops privileges after
 # opening its image and TAP descriptors, before it starts guest execution.
 if (( EUID == 0 )); then
@@ -296,6 +286,14 @@ if (( EUID == 0 )); then
         exit 3
     fi
 fi
+# Opt-in cgroup v2 limits (FIRMAE_QEMU_MEM_MAX, FIRMAE_QEMU_CPU_QUOTA,
+# FIRMAE_QEMU_TASKS_MAX; firmae/limits.py): QEMU is started through
+# `systemd-run --scope ... --`, which puts its own PID into a new scope and then
+# execs QEMU -- same PID ($!), process group and parent. limits.py validates
+# the values, checks that systemd really enforces them and prints the prefix,
+# one word per line. Any failure stops here, before anything is touched: never
+# run unlimited when limits were asked for. None of the variables set (or all
+# empty): nothing is run and the QEMU command line is exactly what it was.
 LIMIT_PREFIX=()
 if [ -n "${FIRMAE_QEMU_MEM_MAX:-}${FIRMAE_QEMU_CPU_QUOTA:-}${FIRMAE_QEMU_TASKS_MAX:-}" ]; then
     if ! LIMIT_WORDS=$(python3 -I "${FIRMAE_DIR}/firmae/limits.py" prefix final "${IID}"); then
@@ -310,9 +308,6 @@ if [ -n "${FIRMAE_QEMU_MEM_MAX:-}${FIRMAE_QEMU_CPU_QUOTA:-}${FIRMAE_QEMU_TASKS_M
     fi
 fi
 
-# Clean up on every exit path -- normal end, error (set -e), Ctrl-C, SIGTERM:
-# stop QEMU, release the image's mount and loop device, and remove the network
-# interfaces, even if start_net failed half-way.
 # monitor and serial sockets: private directory of this image (was predictable
 # /tmp names; the monitor gives code execution with QEMU's privileges)
 mkdir -p "${WORK_DIR}/run"
@@ -379,6 +374,9 @@ stop_net () {
         sudo tunctl -d ${TAPDEV[j]:+"${TAPDEV[j]}"}
     done
 }
+# Clean up on every exit path -- normal end, error (set -e), Ctrl-C, SIGTERM:
+# stop QEMU, release the image's mount and loop device, and remove the network
+# interfaces, even if start_net failed half-way.
 cleanup () {
     local rc=$?
     trap '' INT TERM HUP PIPE      # a second signal must not cut this short

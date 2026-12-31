@@ -7,6 +7,8 @@ import glob
 import io
 import os
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -55,6 +57,33 @@ def make_tar(path, members):
                 info.linkname = payload
                 tar.addfile(info)
     return str(path)
+
+
+def last_error(repo_root, tmp_path, script, psycopg2, **env):
+    """Run scripts/<script>.py by its path from another directory: the last line on stderr."""
+    for d in ("scratch/1", "images", "modules"):
+        (tmp_path / d).mkdir(parents=True)
+    tar = make_tar(tmp_path / "images/1.tar.gz", [("./bin/busybox", "file", elf(MIPS, False))])
+    (tmp_path / "modules/psycopg2.py").write_text(psycopg2)
+    args = {"getArch": [tar, "192.0.2.9"], "tar2db": ["-i", "1", "-f", tar, "-h", "192.0.2.9"]}[script]
+    res = subprocess.run([sys.executable, str(repo_root / "scripts" / (script + ".py"))] + args, cwd=tmp_path,
+                         env={"PATH": os.environ["PATH"], "PYTHONPATH": str(tmp_path / "modules"), **env},
+                         capture_output=True, text=True, timeout=60)
+    return res.stderr.splitlines()[-1]
+
+
+@pytest.mark.parametrize("script", ["getArch", "tar2db"])
+def test_util_is_found_without_the_script_directory_on_sys_path(repo_root, tmp_path, script):
+    """python3 -P and PYTHONSAFEPATH (from Python 3.11 on) leave it out."""
+    psycopg2 = "Error = Exception\ndef connect(**kw):\n    raise Exception('CONNECT ' + kw['host'])\n"
+    line = last_error(repo_root, tmp_path, script, psycopg2, PYTHONSAFEPATH="1")
+    assert line.endswith("Exception: CONNECT 192.0.2.9")
+
+
+@pytest.mark.parametrize("script", ["getArch", "tar2db"])
+def test_a_missing_psycopg2_is_named(repo_root, tmp_path, script):
+    missing = "ModuleNotFoundError: No module named 'psycopg2'"
+    assert last_error(repo_root, tmp_path, script, "raise " + missing.replace(": ", '("') + '")\n') == missing
 
 
 @pytest.mark.parametrize("machine,big,expected", [

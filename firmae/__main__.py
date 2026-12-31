@@ -8,7 +8,7 @@ import sys
 
 from scripts.procgroup import raise_on_sigterm
 
-from . import config, limits, lockprune, qemu, slots
+from . import config, limits, lockprune, qemu, settings
 from .errors import ExitCode, FirmAEError
 from .log import Reporter
 from .pipeline import FIRMWARE_LOCK_DIR, Pipeline
@@ -101,8 +101,8 @@ def main(argv=None):
     # opt-in settings that are set but invalid: refused before the first
     # firmware, not halfway through a directory
     try:
-        slots.max_parallel(os.environ)
-        slots.slot_timeout(os.environ)
+        settings.max_parallel(os.environ)
+        settings.slot_timeout(os.environ)
         lockprune.prune_days(os.environ)
     except ValueError as e:
         say.error(str(e))

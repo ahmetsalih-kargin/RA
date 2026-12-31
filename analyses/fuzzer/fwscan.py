@@ -145,11 +145,6 @@ def iter_strings(path, min_len=4):
         yield carry.decode("ascii")
 
 
-def strings_of(path, min_len=4):
-    """All printable strings of a regular file as a list (small files / tests)."""
-    return list(iter_strings(path, min_len))
-
-
 def strings_matching(path, regex):
     """`strings path | grep -P regex | sort | uniq`."""
     rx = re.compile(regex)

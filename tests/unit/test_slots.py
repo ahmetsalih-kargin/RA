@@ -1,11 +1,10 @@
-"""FIRMAE_MAX_PARALLEL / FIRMAE_SLOT_TIMEOUT (firmae/slots.py): at most N runs
+"""FIRMAE_MAX_PARALLEL / FIRMAE_SLOT_TIMEOUT (firmae/slots.py, settings.py): at most N runs
 work at the same time, each holding one flock'ed scratch/.slots/slot-<i>.lock
 from right after the firmware lock until after release_emulation. Opt-in:
 unset, nothing is created and nothing changes. Same stub project as
 test_pipeline.py; no real emulation."""
 
 import fcntl
-import io
 import os
 import select
 import signal
@@ -19,10 +18,8 @@ import types
 import pytest
 
 import firmae
-from firmae import config, extractuser, slots, __main__ as cli
+from firmae import extractuser, slots, __main__ as cli
 from firmae.errors import ExitCode
-from firmae.log import Reporter
-from firmae.pipeline import Pipeline
 
 from test_locking import extractor_calls, firmware_lock, hold_locks, recording_pipeline
 from test_pipeline import IID, fw, project, run  # noqa: F401  (project is a fixture)
@@ -58,63 +55,6 @@ def no_slot_env(monkeypatch):
     # as root FirmAE extracts as FIRMAE_EXTRACT_USER (default firmae-extract);
     # the stub extractor runs as whoever runs the tests, as in test_pipeline.py
     monkeypatch.setattr(extractuser, "requested_user", lambda environ=None: "")
-
-
-# ---------------------------------------------------------------- settings
-
-@pytest.mark.parametrize("value,expected", [(None, None), ("", None), ("0", None), ("1", 1),
-                                            ("8", 8), ("0008", 8), ("1024", 1024)])
-def test_max_parallel_values(value, expected):
-    env = {} if value is None else {"FIRMAE_MAX_PARALLEL": value}
-    assert slots.max_parallel(env) == expected
-
-
-@pytest.mark.parametrize("value", ["²", "٣", "+3", " 3", "3 ", "3\n", "3.0", "-1", "00", "1025",
-                                   "10000", "99999999999999999999999", "0x10", "3e2", "abc", "1_0"])
-def test_max_parallel_invalid_values_are_errors(value):
-    with pytest.raises(ValueError) as e:
-        slots.max_parallel({"FIRMAE_MAX_PARALLEL": value})
-    assert "FIRMAE_MAX_PARALLEL must be a whole number from 1 to 1024" in str(e.value)
-
-
-@pytest.mark.parametrize("value,expected", [(None, None), ("", None), ("0", None), ("000", None),
-                                            ("5", 5), ("600", 600),
-                                            ("999999999999", slots.MAX_SLOT_TIMEOUT)])
-def test_slot_timeout_values(value, expected):
-    env = {} if value is None else {"FIRMAE_SLOT_TIMEOUT": value}
-    assert slots.slot_timeout(env) == expected
-
-
-@pytest.mark.parametrize("value", ["²", "+3", " 3", "3 ", "3.0", "-1", "1e3", "abc",
-                                   "1000000000000", "9" * 5000])
-def test_slot_timeout_invalid_values_are_errors(value):
-    with pytest.raises(ValueError) as e:
-        slots.slot_timeout({"FIRMAE_SLOT_TIMEOUT": value})
-    assert "FIRMAE_SLOT_TIMEOUT must be a whole number of seconds" in str(e.value)
-
-
-def test_slot_settings_mirror_docker_helper(repo_root):
-    """docker-helper.py keeps its own copy of the FIRMAE_MAX_PARALLEL rule."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("docker_helper_wp1", str(repo_root / "docker-helper.py"))
-    mod = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(mod)
-    except Exception as e:                       # its own imports; not what this test is about
-        pytest.skip("docker-helper.py not importable here: %s" % e)
-    if not hasattr(mod, "max_parallel"):
-        pytest.skip("docker-helper.py has no max_parallel")
-    for value in ("", "0", "1", "0008", "1024", "1025", "00", "+3", " 3", "²", "-1", "3.0"):
-        env = {"FIRMAE_MAX_PARALLEL": value}
-        try:
-            ours = slots.max_parallel(env)
-        except ValueError:
-            ours = "error"
-        try:
-            theirs = mod.max_parallel(env)
-        except Exception:
-            theirs = "error"
-        assert ours == theirs, value
 
 
 # ---------------------------------------------------------------- acquire()

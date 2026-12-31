@@ -34,14 +34,11 @@ def initializer(monkeypatch, repo_root):
     webdriver.ChromeOptions = FakeOptions
     webdriver.Chrome = Driver
     common = types.ModuleType("selenium.webdriver.common")
-    keys = types.ModuleType("selenium.webdriver.common.keys")
-    keys.Keys = object
     by = types.ModuleType("selenium.webdriver.common.by")
     by.By = object
     selenium.webdriver = webdriver
     for name, mod in (("selenium", selenium), ("selenium.webdriver", webdriver),
                       ("selenium.webdriver.common", common),
-                      ("selenium.webdriver.common.keys", keys),
                       ("selenium.webdriver.common.by", by)):
         monkeypatch.setitem(sys.modules, name, mod)
     monkeypatch.syspath_prepend(str(repo_root / "analyses"))

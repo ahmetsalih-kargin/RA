@@ -231,6 +231,14 @@ def hnap_login(ip, s, headers):
               "going on with an empty key".format(results))
 
 
+def login_headers():
+    headers = requests.utils.default_headers()
+    headers[
+        "User-Agent"
+    ] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/56.0.2924.76 Safari/537.36"
+    return headers
+
+
 def get_session(brand, ip):
     """(login type, requests.Session that is logged in as far as we know how)"""
     s = new_session()
@@ -242,10 +250,7 @@ def get_session(brand, ip):
         return login_type, s
 
     elif login_type == "dlink_asp":
-        headers = requests.utils.default_headers()
-        headers[
-            "User-Agent"
-        ] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/56.0.2924.76 Safari/537.36"
+        headers = login_headers()
         headers["Origin"] = "http://" + ip
         headers["Referer"] = "http://" + ip
         headers["Cache-Control"] = "max-age=0"
@@ -262,10 +267,7 @@ def get_session(brand, ip):
         return login_type, s
 
     elif login_type == "dlink_hnap":
-        headers = requests.utils.default_headers()
-        headers[
-            "User-Agent"
-        ] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/56.0.2924.76 Safari/537.36"
+        headers = login_headers()
         headers["SOAPAction"] = '"http://purenetworks.com/HNAP1/Login"'
         headers["Origin"] = "http://" + ip
         headers["Referer"] = "http://" + ip + "/info/Login.html"
@@ -275,10 +277,7 @@ def get_session(brand, ip):
         return login_type, s
 
     elif login_type == "belkin":
-        headers = requests.utils.default_headers()
-        headers[
-            "User-Agent"
-        ] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/56.0.2924.76 Safari/537.36"
+        headers = login_headers()
         headers["Origin"] = "http://" + ip
         headers["Referer"] = "http://" + ip
         headers["Cache-Control"] = "max-age=0"
@@ -293,19 +292,9 @@ def get_session(brand, ip):
         return login_type, s
 
     elif login_type == "trendnet_ccp":
-        headers = requests.utils.default_headers()
-        headers[
-            "User-Agent"
-        ] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/56.0.2924.76 Safari/537.36"
+        headers = login_headers()
         headers["Origin"] = "http://" + ip
         headers["Referer"] = "http://" + ip
-        payload = {
-            "totalMSec": "1539994224.535",
-            "pws": "d41d8cd98f00b204e9800998ecf8427e",
-            "arc_action": "login",
-            "pws_temp": "",
-            "action": "Submit",
-        }
         payload = {
             "html_response_page": "login_fail.htm",
             "login_name": "",
@@ -317,7 +306,7 @@ def get_session(brand, ip):
             "lang_select": "0",
             "login": "Login",
         }
-        r = request("post", "http://" + ip + "/login.ccp", s, headers=headers, data=payload)
+        request("post", "http://" + ip + "/login.ccp", s, headers=headers, data=payload)
         return login_type, s
 
     else:

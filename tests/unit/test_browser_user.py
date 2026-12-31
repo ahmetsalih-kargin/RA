@@ -79,7 +79,7 @@ def run_all(tree, **env):
          "SECRET_OF_ROOT": "x", "LANG": "C.UTF-8"}
     e.update(env)
     # stdin is a pipe (as root's terminal would be something other than /dev/null)
-    res = subprocess.run(["bash", "./analyses_all.sh", "77", "dlink", "192.168.0.1", "127.0.0.1"],
+    res = subprocess.run(["bash", "./analyses_all.sh", "77", "dlink", "192.168.0.1"],
                          cwd=str(tree / "proj" / "analyses"), env=e, capture_output=True, text=True,
                          input="", timeout=120)
     logdir = tree / "scratch" / "77" / "analysis_log"

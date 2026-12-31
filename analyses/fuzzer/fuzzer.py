@@ -34,7 +34,6 @@ PARAM_REGEX = r"^(\?)?[A-Za-z0-9]+=$"
 HEADER_REGEX = r"^(\?)?[A-Za-z0-9]+:$"
 # the lookbehind keeps it linear: no new attempt inside a word that has no ":"
 UPNP_REGEX = "(?<![A-Za-z0-9-])[A-Za-z0-9-]+:[A-Za-z0-9:-]*"
-HNAP_REGEX = "/HNAP1/[A-Za-z0-9]+"
 # How many names of one kind, and how long ones, are taken from the firmware.
 # Real images have some dozens; every one costs at least one request.
 MAX_NAMES = 5000
@@ -69,20 +68,6 @@ EXIT_TIMEOUT = 124
 
 PAYLOAD_LIST = []
 key_value_map = {}
-
-POST_PACKET = """POST {uri} HTTP/1.1
-Host: {host}
-Content-Type: text/xml
-Content-Length: {length}
-{header}
-{body}"""
-
-HNAP_PACKET = """POST /HNAP1/ HTTP/1.1
-Host: {host}
-SOAPAction: "http://purenetworks.com{soap}"
-Content-Length: {length}
-{header}
-{data}"""
 
 SOAP_PACKET = """POST {uri}?{param}{payload} HTTP/1.1
 Host: {host}
@@ -351,9 +336,7 @@ def get_information():
                         continue
                     name = input_tag.get("id")
                 value = input_tag.get("value", "default")
-                # value = input_tag.get('value', '')
                 if not value or value.find("(") != -1:  # maybe function
-                    # if value and value.find('(') != -1: # maybe function
                     value = "default"
                 # linksys patch
                 if BRAND == "linksys":
@@ -730,7 +713,7 @@ def send_soap_dummy(port, uri, param, payload, header):
     send_packet(port, packet)
 
 
-def send_hnap_dummy(port, hnap, data="", header="", need_login=False):
+def send_hnap_dummy(port, hnap, data="", need_login=False):
     headers = requests.utils.default_headers()
     headers["Origin"] = "http://" + TARGET
     headers["SOAPACTION"] = '"http://purenetworks.com{}"'.format(hnap)

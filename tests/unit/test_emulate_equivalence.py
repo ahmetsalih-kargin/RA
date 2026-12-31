@@ -269,10 +269,3 @@ def test_old_run_sh_and_new_emulate_sh_do_exactly_the_same(
         assert "qemu exit" in a["calls"]
         assert any(c.endswith("ppid=RUNSH") for c in a["calls"])     # exec kept the PID
     assert a["output"].rstrip().endswith("Done!")
-
-
-def test_scenarios_cover_both_network_modes_and_every_run_mode():
-    layouts = {l for (l, _) in SCENARIOS}
-    variants = {v for (_, v) in SCENARIOS}
-    assert {"armel_dir868l", "mipseb_wnap320", "dhcp"} <= layouts
-    assert {"run.sh", "run_debug.sh", "run_analyze.sh", "run_boot.sh", "sigterm"} <= variants

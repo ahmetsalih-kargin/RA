@@ -30,7 +30,7 @@ from scripts import procgroup
 from scripts.makeNetwork import EMULATION_FILE, HOSTFWD_FILE, runShWrapper
 from scripts.procgroup import run_with_timeout
 
-from . import extractuser, hostfwd, lockprune, procutil, slots
+from . import extractuser, hostfwd, lockprune, procutil, settings, slots
 from .check import ENDED_EARLY
 from .config import VALID_ARCHS
 from .errors import ExitCode, FirmAEError
@@ -162,22 +162,6 @@ def _directory(path, flags=0, dir_fd=None):
         os.close(fd)
 
 
-MAX_STAGE_TIMEOUT = 7 * 24 * 3600   # upper bound of FIRMAE_TIMEOUT_* (seconds)
-
-
-def stage_timeout(stage, default):
-    """default, or FIRMAE_TIMEOUT_<STAGE> when set to a non-negative integer (0: none).
-    Anything else (also a number with more than 12 significant digits, which
-    int() may refuse) is "not set"; larger values than a week are cut to a week."""
-    value = os.environ.get("FIRMAE_TIMEOUT_%s" % stage.upper(), "").strip()
-    if value.isascii() and value.isdigit():
-        digits = value.lstrip("0")
-        if len(digits) > 12:
-            return default
-        return min(int(digits or "0"), MAX_STAGE_TIMEOUT) or None
-    return default
-
-
 class Pipeline:
     def __init__(self, cfg, option, brand, reporter):
         self.cfg = cfg
@@ -213,7 +197,7 @@ class Pipeline:
         for _ in range(LOCK_REVALIDATE_TRIES):
             fd, busy_retries = Pipeline._flock_once(path, name, what, dir_fd, busy_retries)
             try:
-                if dir_fd is None or Pipeline._still_linked(fd, path, name, dir_fd):
+                if dir_fd is None or Pipeline._still_linked(fd, name, dir_fd):
                     info = os.fstat(fd)
                     # Never truncate a special file or a second name for other data.
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
@@ -276,7 +260,7 @@ class Pipeline:
             raise
 
     @staticmethod
-    def _still_linked(fd, path, name, dir_fd):
+    def _still_linked(fd, name, dir_fd):
         """True if `name` in dir_fd is still the file `fd` is open on (lstat:
         a symlink put in its place is a different file)."""
         try:
@@ -338,8 +322,8 @@ class Pipeline:
         back in _release_lock, after release_emulation (what that does and
         does not guarantee, e.g. after a SIGKILL: firmae/slots.py)."""
         try:
-            n = slots.max_parallel()
-            timeout = slots.slot_timeout()
+            n = settings.max_parallel()
+            timeout = settings.slot_timeout()
         except ValueError as e:          # __main__ refuses it up front; direct callers get it here
             raise FirmAEError("slot", ExitCode.USAGE, str(e))
         if n is None:
@@ -397,7 +381,7 @@ class Pipeline:
         per_init = self.cfg.TIMEOUT + self.cfg.CHECK_TIMEOUT + NETWORK_PER_INIT_MARGIN
         wanted = NETWORK_BASE_TIMEOUT + max(1, candidates) * per_init
         bound = min(wanted, max(NETWORK_MAX_TIMEOUT, NETWORK_BASE_TIMEOUT + per_init))
-        limit = stage_timeout("network", bound)
+        limit = settings.stage_timeout("network", bound)
         if bound < wanted and limit == bound:
             self.say.info("%d init candidates: not all may be tried within %d s "
                           "(FIRMAE_TIMEOUT_NETWORK changes the limit)" % (candidates, bound), "network")
@@ -675,7 +659,7 @@ class Pipeline:
         are mount points there; here they may be links, e.g. to another disk."""
         with _directory(self.cfg.SCRATCH_DIR) as scratch, \
                 _directory(iid, os.O_NOFOLLOW, scratch) as work, self._images_dir() as images:
-            if not self._still_linked(self._lock_fd, "", LOCK_NAME, work):
+            if not self._still_linked(self._lock_fd, LOCK_NAME, work):
                 raise FirmAEError("lock", ExitCode.INTERNAL,
                                   "scratch/%s is not the directory that was locked a moment ago" % iid)
             yield scratch, work, images
@@ -842,7 +826,7 @@ class Pipeline:
         timeout or a missing module is reported as one line and never raised.
         Only Exception is caught -- KeyboardInterrupt and SystemExit (SIGTERM)
         pass through, and run_with_timeout stops the process group first."""
-        limit = stage_timeout("hwprofile", HWPROFILE_TIMEOUT)
+        limit = settings.stage_timeout("hwprofile", HWPROFILE_TIMEOUT)
         argv = ["python3", "-m", "firmae.hwprofile"] + head_args
         argv += ["--out", self.state.path(HWPROFILE_JSON)] + list(tail_args)
         # the CLI's own budget is 80% of the outer limit, so it can still write a
@@ -1143,19 +1127,19 @@ class Pipeline:
             t = time.monotonic()
             self._step("tar2db", ["python3", "-u", "./scripts/tar2db.py", "-i", iid, "-f",
                                   "./images/%s.tar.gz" % iid, "-h", cfg.PSQL_IP],
-                       "tar2db.log", ExitCode.IMAGE, timeout=stage_timeout("tar2db", TAR2DB_TIMEOUT))
+                       "tar2db.log", ExitCode.IMAGE, timeout=settings.stage_timeout("tar2db", TAR2DB_TIMEOUT))
             st.write_time("tar", time.monotonic() - t)
 
             t = time.monotonic()
             self._step("image", ["./scripts/makeImage.sh", iid, arch, filename],
-                       "makeImage.log", ExitCode.IMAGE, timeout=stage_timeout("image", IMAGE_TIMEOUT))
+                       "makeImage.log", ExitCode.IMAGE, timeout=settings.stage_timeout("image", IMAGE_TIMEOUT))
             st.write_time("image", time.monotonic() - t)
 
             t = time.monotonic()
             say.info("infer network start!!!", "network")
             self._hw_dyn_pending = True
-            self._step("network", ["python3", "-u", "./scripts/makeNetwork.py", "-i", iid, "-q",
-                                   "-o", "-a", arch],
+            self._step("network", ["python3", "-u", "./scripts/makeNetwork.py", "-i", iid, "-o",
+                                   "-a", arch],
                        "makeNetwork.log", ExitCode.NETWORK, timeout=self._network_timeout())
             st.write_time("network", time.monotonic() - t)
             self._hw_dyn_pending = False
@@ -1224,8 +1208,7 @@ class Pipeline:
             with procgroup.signals_held():       # else a signal in here leaves a mode nobody stops
                 proc = subprocess.Popen((["setpriv", "--pdeathsig", "TERM", "--"] if analyze else [])
                                         + ["bash", "scripts/run_mode.sh", self.option, iid, arch, brand, ip,
-                                           "true" if web else "false", "true" if ping else "false",
-                                           self.cfg.PSQL_IP],
+                                           "true" if web else "false", "true" if ping else "false"],
                                         cwd=self.cfg.root, env=self.cfg.env(), start_new_session=analyze,
                                         stdin=self._lock_fd if analyze else None,
                                         preexec_fn=procgroup.unblock_signals)

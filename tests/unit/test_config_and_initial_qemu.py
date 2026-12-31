@@ -76,16 +76,6 @@ bash app/run.sh
     assert result.stdout.splitlines() == [str(local), str(local)]
 
 
-def test_mipseb_kill_pattern_also_matches_mipsel(repo_root):
-    """KNOWN BUG (measured in Phase 0): check_emulation.sh kills
-    `ps aux | grep $(get_qemu mipseb)`; that pattern is a prefix of the
-    mipsel binary name, so a mipseb run kills mipsel emulations too."""
-    res = bash(repo_root, 'get_qemu mipseb')
-    pattern = res.stdout.strip()
-    assert pattern == "qemu-system-mips"
-    assert pattern in "qemu-system-mipsel"
-
-
 # --------------------------------------------------------------------------
 # scripts/run.<arch>.sh — initial emulation command line
 # --------------------------------------------------------------------------

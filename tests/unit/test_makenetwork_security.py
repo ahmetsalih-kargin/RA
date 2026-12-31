@@ -11,11 +11,13 @@ reading scratch/<IID>/emulation.conf) runs as root on the host:
 """
 
 import os
+import shutil
 import subprocess
 import sys
 
 import pytest
 
+from firmae import check
 from scripts import makeNetwork as mn
 
 
@@ -352,6 +354,7 @@ def infer(target, monkeypatch, firmae_env):
 
     def emulate(argv, timeout, **kw):
         if argv[0].endswith("inferDefault.py"):   # run through run_with_timeout as well
+            assert argv[1:] == ["1"]              # as test_inferdefault.py starts the real one
             calls.append("inferDefault")
             return 0, False
         calls.append("emulate")
@@ -451,7 +454,7 @@ def _process(t, monkeypatch, targetFile, targetData):
     monkeypatch.setattr(mn, "inferNetwork",
                         lambda *a: (INIT, [], targetFile, targetData, []))
     monkeypatch.setattr(mn, "checkNetwork", lambda n: ([], "None"))
-    return mn.process(1, "mips", "el", False, str(t / "run.sh"))
+    return mn.process(1, "mips", "el", str(t / "run.sh"))
 
 
 def test_process_restores_the_init_script_byte_for_byte(target, monkeypatch):
@@ -511,7 +514,7 @@ def test_read_with_exception_is_lossless_and_bounded(tmp_path):
 
 @pytest.mark.parametrize("argv,outfile", [
     (["-i", "0", "-o", "-a", "mipsel"], "/w/scratch/0/run.sh"),   # was: outfile=True
-    (["-i", "7", "-q", "-o", "-a", "armel"], "/w/scratch/7/run.sh"),
+    (["-i", "7", "-o", "-a", "armel"], "/w/scratch/7/run.sh"),
 ])
 def test_main_builds_the_output_path_for_every_iid(monkeypatch, argv, outfile):
     seen = []
@@ -519,7 +522,7 @@ def test_main_builds_the_output_path_for_every_iid(monkeypatch, argv, outfile):
     monkeypatch.setattr(mn, "process", lambda *a: seen.append(a))
     monkeypatch.setattr(sys, "argv", ["makeNetwork.py"] + argv)
     assert mn.main() is None                     # exit status unchanged (0)
-    assert seen[0][4] == outfile
+    assert seen[0][3] == outfile
 
 
 def test_main_without_iid_fails_clearly(monkeypatch):
@@ -527,6 +530,40 @@ def test_main_without_iid_fails_clearly(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["makeNetwork.py", "-o", "-a", "mipsel"])
     with pytest.raises(Exception, match="No image id"):
         mn.main()
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize("flags", [(), ("-E",), ("-s", "-E"), ("-I",)], ids=" ".join)
+@pytest.mark.parametrize("through_link", [False, True])
+def test_the_script_finds_firmae_and_nothing_else(repo_root, tmp_path, flags, through_link):
+    """Run as root: modules come from the installation, never from the working directory.
+    Started with a bad FIRMAE_HWMOCK, which it refuses once everything is imported."""
+    home, cwd = tmp_path / "home", tmp_path / "cwd"
+    for package in ("firmae", "scripts"):
+        shutil.copytree(repo_root / package, home / package, ignore=shutil.ignore_patterns("__pycache__"))
+        (cwd / package).mkdir(parents=True)
+        (cwd / package / "__init__.py").write_text("raise SystemExit('PLANTED')\n")
+    for planted in ("settings.py", "ipaddress.py", "imagepath.py"):
+        (cwd / planted).write_text("raise SystemExit('PLANTED')\n")
+    (cwd / "firmae.config").write_text("")
+    script = home / "scripts" / "makeNetwork.py"
+    if through_link:
+        link = tmp_path / "bin" / "makeNetwork.py"
+        link.parent.mkdir()
+        link.symlink_to(script)
+        script = link
+    res = subprocess.run([sys.executable, *flags, "-u", str(script), "-i", "1", "-o", "-a", "mipsel"], cwd=cwd,
+                         env={"PATH": "/usr/bin:/bin", "FIRMAE_HWMOCK": "x", "PYTHONDONTWRITEBYTECODE": "1"},
+                         capture_output=True, text=True, timeout=60)
+    assert res.returncode == 1
+    assert res.stderr.splitlines()[-1].endswith("HwmockError: FIRMAE_HWMOCK must be 0 or 1, not 'x'"), res.stderr
+
+
+def test_the_installation_directory_hides_none_of_pythons_modules(repo_root):
+    code = "import runpy, sys; runpy.run_path(sys.argv[1]); print(sys.path.index(sys.argv[2]) - len(sys.path))"
+    res = subprocess.run([sys.executable, "-I", "-c", code, str(repo_root / "scripts" / "makeNetwork.py"),
+                          str(repo_root)], capture_output=True, text=True, timeout=60)
+    assert res.stdout == "-1\n", res.stderr           # the last entry
 
 
 # --------------------------------------------------------------------------
@@ -569,7 +606,7 @@ def _tried(t, monkeypatch, inits):
     monkeypatch.setattr(mn, "SCRATCHDIR", str(t.parent))
     tried = []
     monkeypatch.setattr(mn, "inferNetwork", lambda iid, arch, end, init: tried.append(init))
-    assert mn.process(1, "mips", "el", False, str(t / "run.sh")) is False
+    assert mn.process(1, "mips", "el", str(t / "run.sh")) is False
     return tried
 
 
@@ -596,11 +633,26 @@ def test_guest_addresses_keep_the_order_of_the_networks(target, monkeypatch, fir
         ips = ["192.168.%d.1" % n for n in (40 + k, 7, 200 - k, 90)]
         nets = [(ip, "eth%d" % i, None, None, "br%d" % i) for i, ip in enumerate(ips)]
         monkeypatch.setattr(mn, "inferNetwork", lambda *a: (INIT, nets, None, None, []))
-        mn.process(1, "mips", "el", False, str(t / "run.sh"))
+        mn.process(1, "mips", "el", str(t / "run.sh"))
         assert (t / "ip_num").read_text() == "4"
         assert [(t / ("ip.%d" % i)).read_text() for i in range(4)] == ips
     # an address of two networks is one address
     nets = [(ip, "eth%d" % i, i, None, "br0") for i, ip in enumerate(("192.168.9.1", "192.168.3.1", "192.168.9.1"))]
-    mn.process(1, "mips", "el", False, str(t / "run.sh"))
+    mn.process(1, "mips", "el", str(t / "run.sh"))
     assert (t / "ip_num").read_text() == "2"
     assert [(t / ("ip.%d" % i)).read_text() for i in range(2)] == ["192.168.9.1", "192.168.3.1"]
+
+
+def test_the_emulation_check_accepts_the_arguments_it_is_given(target, monkeypatch, firmae_env, capsys):
+    t, _ = target
+    (t / "init").write_text("/etc/rcS\n")
+    monkeypatch.setattr(mn, "SCRATCHDIR", str(t.parent))
+    monkeypatch.setattr(mn, "inferNetwork", lambda *a: (INIT, [("10.0.0.1", "eth0", None, None, "br0")], None, None, []))
+    calls = []
+    monkeypatch.setattr(mn.subprocess, "call", calls.append)
+    mn.process(1, "mips", "el", str(t / "run.sh"))
+    capsys.readouterr()
+    [argv] = calls
+    # the next step after the arguments; check_emulation.sh passes its name and "$@" on
+    assert check.main(argv, root=str(t / "image")) == 1
+    assert "firmae.config" in capsys.readouterr().out

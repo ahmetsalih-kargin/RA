@@ -15,6 +15,8 @@ import signal
 import subprocess
 import time
 
+import pytest
+
 from scripts import makeNetwork as mn
 
 FAKE_QEMU = """#!/bin/bash
@@ -30,6 +32,18 @@ while true; do sleep 0.1; done
 """
 
 MODES = ("run.sh", "run_debug.sh", "run_analyze.sh", "run_boot.sh")
+
+
+def free_ports(n, exclude=()):
+    """n free ports inside the hostfwd range (they must pass read_hostfwd)."""
+    found = []
+    start = mn.HOSTFWD_PORT_MIN + (os.getpid() * 7919) % 9000
+    for p in list(range(start, mn.HOSTFWD_PORT_MAX + 1)) + list(range(mn.HOSTFWD_PORT_MIN, start)):
+        if p not in exclude and mn.hostPortIsFree("tcp", p) and mn.hostPortIsFree("udp", p):
+            found.append(p)
+            if len(found) == n:
+                return found
+    pytest.skip("no free ports in the hostfwd range")
 
 
 class World:
@@ -113,6 +127,16 @@ class World:
                                 text=True, start_new_session=True,
                                 preexec_fn=ignore if background else None)
 
+    def qemu_network(self, emulation):
+        """The NIC arguments QEMU gets from emulate.sh for this emulation.conf text."""
+        self.install(emulation)
+        self.stub("sleep", "exit 0")          # nothing here needs time
+        p = self.start(QEMU_EXIT_AFTER="0", QEMU_LOG_ARGS="1")
+        out, _ = p.communicate(timeout=60)
+        assert p.returncode == 0, out
+        args = next(c for c in self.calls() if c.startswith("qemu args "))
+        return args.split(" -display none ", 1)[1].split(" -runas ", 1)[0]
+
     def calls(self, firewall=False):
         """Logged commands; the firewall ones only when asked."""
         lines = self.log.read_text().splitlines() if self.log.exists() else []
@@ -128,3 +152,13 @@ class World:
     def guest_files(self):
         d = self.image / "firmadyne"
         return {p.name: p.read_text() for p in sorted(d.iterdir()) if p.is_file()}
+
+
+@pytest.fixture
+def qemu_net(repo_root, tmp_path, iptables_stubs):
+    """qemu_net(emulation): the NIC arguments that scripts/emulate.sh passes to
+    QEMU (a stub) for an emulation.conf text."""
+    def run(emulation):
+        iid = mn.parseEmulation(emulation)["iid"]
+        return World(tmp_path / "world", repo_root, iptables_stubs, iid=iid).qemu_network(emulation)
+    return run

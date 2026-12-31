@@ -23,7 +23,7 @@ from scripts import makeNetwork as mn
 LINUX = sys.platform.startswith("linux")
 if LINUX:
     from firmae import image
-    from test_image_py import LOOP, OLD_HEADINGS, OLD_SEQUENCE, World, _fake_image, _tree
+    from test_image_py import OLD_HEADINGS, OLD_SEQUENCE, World, _fake_image, _tree
 else:                                   # O_NOFOLLOW & co. do not exist on Windows
     image = None
 
@@ -36,34 +36,19 @@ HWMOCK_FILES = ("firmadyne/libhwmock.so", "firmadyne/hwinit.sh", "firmadyne/hwmo
 
 # =========================================================== host config
 
-GOOD = [(None, False), ("", False), ("0", False), ("1", True)]
-BAD = ["2", "true", "yes", "on", " 1", "1 ", "1\n", "01", "-1", "1;rm -rf /", "\x001"]
+# which values are good or bad: test_settings.py
 
-
-@pytest.mark.parametrize("value,expected", GOOD)
-def test_makenetwork_accepts_only_0_and_1(value, expected):
-    env = {} if value is None else {"FIRMAE_HWMOCK": value}
-    assert mn.hwmockEnabled(env) is expected
-
-
-@pytest.mark.parametrize("value", BAD)
-def test_makenetwork_refuses_other_values(value):
-    with pytest.raises(mn.HwmockError, match="FIRMAE_HWMOCK must be 0 or 1"):
-        mn.hwmockEnabled({"FIRMAE_HWMOCK": value})
+def test_makenetwork_reads_the_switch():
+    assert mn.hwmockEnabled({"FIRMAE_HWMOCK": "1"}) is True and mn.hwmockEnabled({}) is False
+    with pytest.raises(mn.HwmockError, match=r"^FIRMAE_HWMOCK must be 0 or 1, not 'yes'\Z"):
+        mn.hwmockEnabled({"FIRMAE_HWMOCK": "yes"})
 
 
 @needs_linux
-@pytest.mark.parametrize("value,expected", GOOD)
-def test_image_accepts_only_0_and_1(value, expected):
-    env = {} if value is None else {"FIRMAE_HWMOCK": value}
-    assert image.hwmock_enabled(env) is expected
-
-
-@needs_linux
-@pytest.mark.parametrize("value", BAD)
-def test_image_refuses_other_values(value):
-    with pytest.raises(image.ImageError, match="FIRMAE_HWMOCK must be 0 or 1"):
-        image.hwmock_enabled({"FIRMAE_HWMOCK": value})
+def test_image_reads_the_switch():
+    assert image.hwmock_enabled({"FIRMAE_HWMOCK": "1"}) is True and image.hwmock_enabled({}) is False
+    with pytest.raises(image.ImageError, match=r"^Error: FIRMAE_HWMOCK must be 0 or 1, not 'yes'\Z"):
+        image.hwmock_enabled({"FIRMAE_HWMOCK": "yes"})
 
 
 def test_firmae_config_documents_the_switch():
@@ -283,6 +268,15 @@ def test_conf_tables_libhwmock_reads_fully_are_accepted(data):
 
 
 @needs_linux
+def test_conf_line_length_limit_is_the_librarys():
+    """The library reads a line of 255 characters and skips a longer one."""
+    line = b"/dev/x null #".ljust(255, b"c")
+    assert image.check_hwmock_conf(line + b"\n", "t") == line + b"\n"
+    with pytest.raises(image.ImageError, match="line 1: the line is 256 characters or longer"):
+        image.check_hwmock_conf(line + b"c\n", "t")
+
+
+@needs_linux
 def test_conf_of_exactly_8_kib_must_end_with_a_newline():
     body = b"/dev/watchdog watchdog\n"
     filler = b"#" * (image.HWMOCK_CONF_MAX - len(body) - len(b"/dev/x null") - 1) + b"\n"
@@ -353,7 +347,9 @@ def test_decision_table():
     # any other init= is wrapped the same way; rdinit= always means "default order"
     assert mn.hwmockInit("init=/usr/sbin/procd_init.sh") == (mn.HWMOCK_INIT, "/usr/sbin/procd_init.sh")
     assert mn.hwmockInit("rdinit=/usr/sbin/whatever.sh") == (mn.HWMOCK_INIT, "")
-    assert mn.KERNEL_DEFAULT_INITS == ("/sbin/init", "/etc/init", "/bin/init", "/bin/sh")
+    # that order, in the wrapper itself
+    with open(os.path.join(REPO, "scripts", "hwinit.sh"), encoding="utf-8") as f:
+        assert "\nfor hwinit_try in /sbin/init /etc/init /bin/init /bin/sh; do\n" in f.read()
 
 
 @pytest.mark.parametrize("value", ["init=/a", "init=/sbin/in", "init=/firmadyne/hwinit.sh",
@@ -523,7 +519,7 @@ def test_process_removes_a_stale_marker(infer):
     (t / "init").write_text("/etc/rcS\n")
     (t / mn.HWMOCK_MARKER).write_text("1\n")
     mp.setattr(mn, "inferNetwork", lambda *a: None)          # no usable candidate
-    assert mn.process(1, "mips", "el", False, str(t / "run.sh")) is False
+    assert mn.process(1, "mips", "el", str(t / "run.sh")) is False
     assert not (t / mn.HWMOCK_MARKER).exists()
 
 
@@ -844,7 +840,7 @@ def _scan(tmp_path, data, name="qemu.final.serial.log", hwmock=True):
     """hwmock=True: as for a run the host booted through the wrapper."""
     p = tmp_path / name
     p.write_bytes(data)
-    return hwserial.scan_serial_log(str(p), hwmock=hwmock)
+    return hwserial.scan_serial_logs([str(p)], hwmock=hwmock)
 
 
 HW_LINES = (b"[hwmock] open pid=301 comm=watchdog path=/dev/watchdog\n"

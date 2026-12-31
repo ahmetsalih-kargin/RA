@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 
-import os
 import tarfile
 import getopt
+import os
 import sys
 import re
 import hashlib
-import psycopg2
+
+if not __package__:     # started as a file: see scripts/makeNetwork.py
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+try:  # run as ./scripts/tar2db.py
+    from util import connect
+except ImportError:  # imported as scripts.tar2db (tests), or python3 -I
+    from scripts.util import connect
 
 psql_ip = ""
 
@@ -167,10 +174,7 @@ def process(iid, infile):
     global psql_ip
     (files, links) = getFileHashes(infile)
 
-    dbh = psycopg2.connect(
-        database="firmware", user="firmadyne", password=os.environ.get("FIRMAE_DB_PASSWORD", "firmadyne"), host=psql_ip,
-        port=os.environ.get("FIRMAE_DB_PORT") or None  # unset: libpq default (PGPORT, else 5432)
-    )
+    dbh = connect(psql_ip)
     try:
         cur = dbh.cursor()
         oids = getOids(files, cur)

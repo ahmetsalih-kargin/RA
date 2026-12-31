@@ -71,7 +71,7 @@ def dh(repo_root, tmp_path, monkeypatch):
 
 def test_check_mode_passes_names_as_arguments(dh):
     helper, calls, root = dh
-    helper.run_core(0, "-c", "d;link", "/fw dir/" + EVIL, "docker0_x")
+    helper._run_core("-c", "d;link", "/fw dir/" + EVIL, "docker0_x")
     run, exe = calls[0], calls[1]
     assert run[:4] == ["docker", "run", "-dit", "--rm"]
     assert "/fw dir:/work/firmwares:ro" in run
@@ -105,7 +105,7 @@ def set_tty(monkeypatch, helper, tty):
 def test_debug_mode_is_interactive(dh, monkeypatch):
     helper, calls, _ = dh
     set_tty(monkeypatch, helper, True)
-    helper.run_core(0, "-d", "auto", "/fw/" + EVIL, "docker0_x")
+    helper._run_core("-d", "auto", "/fw/" + EVIL, "docker0_x")
     assert calls[1][:4] == ["docker", "exec", "-it", "docker0_x"]
     assert calls[1][-3:] == ["-d", "auto", EVIL]
 
@@ -116,7 +116,7 @@ def test_without_a_terminal_the_pipeline_runs_in_the_foreground(dh, monkeypatch,
     shell of run mode would end at once and take the container with it."""
     helper, calls, _ = dh
     set_tty(monkeypatch, helper, False)
-    assert helper._run_core(0, mode, "auto", "/fw/" + EVIL, "docker0_x") == ("docker0_x", 0)
+    assert helper._run_core(mode, "auto", "/fw/" + EVIL, "docker0_x") == ("docker0_x", 0)
     assert calls[1:] == [["docker", "exec", "-i", "docker0_x", "bash", "-c", helper.RUN_IN_CONTAINER,
                           "_", mode, "auto", EVIL]]
 
@@ -124,7 +124,7 @@ def test_without_a_terminal_the_pipeline_runs_in_the_foreground(dh, monkeypatch,
 def test_run_mode_on_a_terminal_starts_the_pipeline_and_opens_a_shell(dh, monkeypatch):
     helper, calls, _ = dh
     set_tty(monkeypatch, helper, True)
-    assert helper._run_core(0, "-r", "auto", "/fw/x.bin", "docker0_x") == ("docker0_x", 0)
+    assert helper._run_core("-r", "auto", "/fw/x.bin", "docker0_x") == ("docker0_x", 0)
     assert calls[1][:4] == ["docker", "exec", "-d", "docker0_x"]
     assert calls[2:] == [["docker", "exec", "-it", "docker0_x", "bash", "-c", "bash; exit 0"]]
 
@@ -134,7 +134,7 @@ def test_run_mode_reports_a_pipeline_that_ended_before_the_shell(dh, monkeypatch
     helper, _, _ = dh
     set_tty(monkeypatch, helper, True)
     helper.container_log, helper.container_status = b"[*] start\n[-] docker container failed to connect\n", b"12\n"
-    assert helper._run_core(0, "-r", "auto", "/fw/x.bin", "docker0_x") == ("docker0_x", 12)
+    assert helper._run_core("-r", "auto", "/fw/x.bin", "docker0_x") == ("docker0_x", 12)
     assert caplog.messages[-1] == ("[-] docker0_x: exit 12 (DATABASE): docker container failed to connect "
                                    "(log: scratch/docker0_x.log)")
 
@@ -147,7 +147,7 @@ def test_logs_of_other_runs_are_left_alone(dh, monkeypatch, mode):
     others = [root / "scratch" / n for n in ("x.bin.log", "docker0_x.bin_0.log")]
     for log in others:
         log.write_text("another run")
-    helper._run_core(0, mode, "auto", "/fw/x.bin", "docker0_x")
+    helper._run_core(mode, "auto", "/fw/x.bin", "docker0_x")
     assert [log.read_text() for log in others] == ["another run"] * 2
 
 
@@ -179,7 +179,7 @@ def test_ctrl_c_is_the_normal_end_of_the_debug_console(dh, monkeypatch, caplog, 
     helper, _, _ = dh
     set_tty(monkeypatch, helper, tty)
     monkeypatch.setattr(_mod(helper)["sp"], "call", lambda argv: 130)
-    assert helper._run_core(0, mode, "auto", "/fw/x.bin", "docker0_x") == ("docker0_x", code)
+    assert helper._run_core(mode, "auto", "/fw/x.bin", "docker0_x") == ("docker0_x", code)
     assert bool([r for r in caplog.records if r.levelname == "ERROR"]) is bool(code)
 
 
@@ -442,7 +442,7 @@ def test_signal_just_before_the_cleanup_does_not_skip_it(dh, monkeypatch, tmp_pa
     fw.write_text("x")
     stopped = []
 
-    def run_core(idx, mode, brand, firmware_path, docker_name):
+    def run_core(mode, brand, firmware_path, docker_name):
         helper.started.add(docker_name)
         if error:
             raise error
@@ -499,11 +499,11 @@ def test_waits_for_iid_instead_of_giving_up_on_first_empty_answer(dh, monkeypatc
     (root / "images" / "5.tar.gz").write_text("x")
     seen = {}
 
-    def fake_check(firmware, name, brand, iid, is_emulation=True, since=None):
+    def fake_check(name, iid, is_emulation=True, since=None):
         seen["since"] = since
         return True
     monkeypatch.setattr(helper, "check_result", fake_check)
-    helper.run_core(0, "-c", "b", "/fw/x.bin", "docker0_x")
+    helper._run_core("-c", "b", "/fw/x.bin", "docker0_x")
     assert len(n) == 21 and isinstance(seen["since"], float)
 
 
@@ -515,7 +515,7 @@ def test_iid_never_appearing_is_a_failure_and_db_errors_are_retried(dh, monkeypa
         raise RuntimeError("db down")
     monkeypatch.setattr(mod["util"], "get_iid", boom)
     helper.IID_WAIT_SECONDS = 5
-    assert helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", 1)
+    assert helper._run_core("-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", 1)
 
 
 def test_check_result_ignores_stale_result_file(dh):
@@ -525,13 +525,13 @@ def test_check_result_ignores_stale_result_file(dh):
     res = d / "result"
     res.write_text("true")
     os.utime(res, (1000, 1000))
-    assert helper.check_result("fw", "d", "b", 7, True, since=time.time()) is None
+    assert helper.check_result("d", 7, True, since=time.time()) is None
     os.utime(res, None)
-    assert helper.check_result("fw", "d", "b", 7, True, since=time.time() - 5) is True
+    assert helper.check_result("d", 7, True, since=time.time() - 5) is True
     res.write_text("false")
-    assert helper.check_result("fw", "d", "b", 7, True, since=time.time() - 5) is False
+    assert helper.check_result("d", 7, True, since=time.time() - 5) is False
     res.write_text("partial")                      # only an analysis can be partial
-    assert helper.check_result("fw", "d", "b", 7, True, since=time.time() - 5) is False
+    assert helper.check_result("d", 7, True, since=time.time() - 5) is False
 
 
 def test_check_result_waits_for_the_content_of_an_empty_file(dh, monkeypatch):
@@ -543,7 +543,7 @@ def test_check_result_waits_for_the_content_of_an_empty_file(dh, monkeypatch):
     slept = []
     monkeypatch.setattr(_mod(helper)["time"], "sleep",
                         lambda s: slept.append(s) or len(slept) == 4 and res.write_text("true\n"))
-    assert helper.check_result("fw", "d", "b", 7, True, since=time.time() - 5) is True
+    assert helper.check_result("d", 7, True, since=time.time() - 5) is True
     assert len(slept) == 4
 
 
@@ -569,7 +569,7 @@ def test_partial_analysis_is_not_reported_as_finished(dh, monkeypatch, caplog, r
     os.utime(log / "result", (future, future))
     helper.container_status = b"0\n"               # run.sh does not fail for a failed step
     with caplog.at_level("INFO"):
-        assert helper._run_core(0, "-a", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", 0)
+        assert helper._run_core("-a", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", 0)
     outcome = [(r.levelname, r.getMessage()) for r in caplog.records if "analysis" in r.getMessage()]
     assert len(outcome) == 1 and outcome[0][0] == level and text in outcome[0][1]
 
@@ -648,7 +648,7 @@ def test_batch_exits_nonzero_when_a_firmware_fails(dh, monkeypatch, tmp_path):
     codes = {"x.bin": 0, "y.bin": 50, "z.bin": 30}
     paths = []
     monkeypatch.setattr(mod["docker_helper"], "_run_core", lambda *a: (
-        "n", (paths.append(a[4]), codes[os.path.basename(a[4])])[1]))
+        "n", (paths.append(a[3]), codes[os.path.basename(a[3])])[1]))
     monkeypatch.setattr(mod["docker_helper"], "stop_core", lambda self, n: b"")
     monkeypatch.chdir(root)
     monkeypatch.setattr(mod["sys"], "argv", ["docker-helper.py", "-ec", "b", str(lst)])
@@ -699,13 +699,44 @@ def test_container_settings_are_passed_by_name(dh, monkeypatch, env, expected):
         monkeypatch.delenv(name, raising=False)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    helper.run_core(0, "-c", "auto", "/fw/x.bin", "docker0_x")
+    helper._run_core("-c", "auto", "/fw/x.bin", "docker0_x")
     run = calls[0]
     image = run.index("fcore")
     passed = [a for i, a in enumerate(run[:image]) if a == "-e" or (i and run[i - 1] == "-e")]
     assert passed == expected
     # only the names: the values never appear on the docker command line
     assert all(v not in run for v in env.values())
+
+
+# What the panel hands to docker-helper.py and a container does not get by name, and why
+NOT_PASSED_ON = {
+    "FIRMAE_MAX_PARALLEL": "docker-helper.py's own: how many containers at once",
+    "FIRMAE_SLOT_TIMEOUT": "only used together with FIRMAE_MAX_PARALLEL (firmae/slots.py)",
+    "FIRMAE_HWMOCK": "hwmock_env_args() checks it and passes it on",
+    "FIRMAE_HWMOCK_CONF": "hwmock_env_args() passes on its path inside the container",
+    "FIRMAE_QEMU_MEM_MAX": "host mode only, refuse_host_only_limits()",
+    "FIRMAE_QEMU_CPU_QUOTA": "host mode only, refuse_host_only_limits()",
+    "FIRMAE_QEMU_TASKS_MAX": "host mode only, refuse_host_only_limits()",
+    "FIRMAE_EXTRACT_USER": "an account of the host",
+    "FIRMAE_EXTRACT_TMP": "a directory of the host",
+    "FIRMAE_BROWSER_USER": "an account of the host",
+    "FIRMAE_BROWSER_TMP": "a directory of the host",
+    "FIRMAE_BROWSER_LOCK_WAIT": "a container's browser has no other run to wait for",
+    "FIRMAE_CHROME_NO_SANDBOX": "the analysis only refuses it; without it the sandbox is on",
+    "FIRMAE_DOCKER_APPARMOR": "an option of `docker run`, apparmor_flags()",
+    "FIRMAE_DOCKER_PRIVILEGED": "refused by run_argv()",
+    "FIRMAE_DOCKER_MEMORY": "an option of `docker run`, docker_limit_args()",
+    "FIRMAE_DOCKER_CPUS": "an option of `docker run`, docker_limit_args()",
+    "FIRMAE_DOCKER_PIDS": "an option of `docker run`, docker_limit_args()",
+}
+
+
+def test_settings_of_the_panel_reach_the_container(dh):
+    """A new setting has to be in both lists, or here with a reason."""
+    from gui import runner
+    passed = set(type(dh[0]).PASSED_ENV)
+    assert set(runner.PASSED_SETTINGS) - passed == set(NOT_PASSED_ON)
+    assert passed <= set(runner.PASSED_SETTINGS)       # else it is lost between the panel and us
 
 
 @pytest.mark.parametrize("env, emulation, analysis", [
@@ -725,8 +756,8 @@ def test_we_do_not_give_up_before_the_limits_of_the_stages(dh, monkeypatch, env,
         monkeypatch.setenv(name, value)
     waits = []
     monkeypatch.setattr(helper, "wait_for", lambda name, seconds, ready: waits.append(seconds))
-    helper.check_result("x.bin", "docker0_x", "b", 5, True)
-    helper.check_result("x.bin", "docker0_x", "b", 5, False)
+    helper.check_result("docker0_x", 5, True)
+    helper.check_result("docker0_x", 5, False)
     assert waits == [emulation, analysis]
 
 
@@ -753,7 +784,7 @@ def test_the_long_wait_for_the_analysis_ends_with_the_pipeline(dh, registered, m
             (root / "scratch" / "docker0_x.status").write_bytes(status)
     monkeypatch.setattr(_mod(helper)["time"], "sleep", sleep)
     monkeypatch.setattr(helper, "pipeline_running", lambda name: clock[0] < end)
-    assert helper._run_core(0, "-a", "b", str(root / "x.bin"), "docker0_x") == ("docker0_x", code)
+    assert helper._run_core("-a", "b", str(root / "x.bin"), "docker0_x") == ("docker0_x", code)
     assert end <= clock[0] <= end + late + 1       # + 1: one last look for the status
     assert "exit %d (" % code in caplog.messages[-1]
 
@@ -788,12 +819,12 @@ def test_db_host_is_for_the_container_only(dh, clean_env):
     clean_env.setattr(mod["util"], "get_iid", lambda path, ip: asked.append(ip) or "")
     clean_env.setattr(helper, "IID_WAIT_SECONDS", 2)
     clean_env.setenv("FIRMAE_DOCKER_DB_HOST", "host.docker.internal")
-    assert helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", 124)
+    assert helper._run_core("-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", 124)
     assert asked == ["127.0.0.1"] * 2 and "FIRMAE_DOCKER_DB_HOST" in calls[0]
     calls.clear()
     clean_env.setenv("FIRMAE_DOCKER_DB_HOST", "a,b")
     with pytest.raises(mod["DockerSetupError"], match="FIRMAE_DOCKER_DB_HOST"):
-        helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x")
+        helper._run_core("-c", "b", "/fw/x.bin", "docker0_x")
     assert calls == []
 
 
@@ -822,7 +853,7 @@ def test_unreachable_database_shows_the_containers_message(dh, clean_env, caplog
         (root / "scratch" / "docker0_x.log").write_bytes(b"".join(NO_DATABASE))
         (root / "scratch" / "docker0_x.status").write_text("12\n")
     clean_env.setattr(helper, "check_result", ended)
-    assert helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", 12)
+    assert helper._run_core("-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", 12)
     assert caplog.messages[-1] == ("[-] docker0_x: exit 12 (DATABASE): docker container failed to connect to the "
                                    "hosts' postgresql! Tried 172.17.0.1 port 5433; more (log: scratch/docker0_x.log)")
     assert not [m for m in caplog.messages if "emulation failed" in m]
@@ -843,7 +874,7 @@ def test_the_wait_for_the_tarball_ends_with_the_pipeline(dh, clean_env, caplog, 
     clean_env.setattr(_mod(helper)["time"], "sleep", sleep)
     clean_env.setattr(_mod(helper)["util"], "get_iid", lambda path, ip: 5)
     clean_env.setattr(helper, "pipeline_running", lambda name: status is not None or len(slept) < 30)
-    assert helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", code)
+    assert helper._run_core("-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", code)
     assert 30 <= len(slept) <= 30 + helper.PIPELINE_CHECK_SECONDS + 3
     assert ("exit %d (" % code) in caplog.messages[-1]
 
@@ -894,7 +925,7 @@ def hwmock_run(dh, monkeypatch, hwmock, conf=None, built=True):
     if built:
         (root / "binaries").mkdir(exist_ok=True)
         (root / "binaries" / "libhwmock.so.mipsel").write_bytes(b"\x7fELF")
-    helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+    helper._run_core("-d", "auto", "/fw/x.bin", "docker0_x")
     return calls, root
 
 
@@ -1003,7 +1034,7 @@ def test_check_result_stops_when_the_pipeline_ended_without_a_result(dh, monkeyp
         seen.append(argv)
         return subprocess.CompletedProcess(argv, 1)
     monkeypatch.setattr(mod["sp"], "run", gone)
-    assert helper.check_result("fw", "docker0_x", "b", 9, True, since=time.time()) is None
+    assert helper.check_result("docker0_x", 9, True, since=time.time()) is None
     assert seen and seen[0] == ["docker", "exec", "docker0_x", "pgrep", "-f", "python3 -m firmae"]
     assert len(seen) == 1                       # stopped at the first check
 
@@ -1018,7 +1049,7 @@ def test_check_result_reads_a_result_written_just_before_the_pipeline_ended(dh, 
         (d / "result").write_text("true")       # finished between the two looks
         return subprocess.CompletedProcess(argv, 1)
     monkeypatch.setattr(mod["sp"], "run", gone)
-    assert helper.check_result("fw", "docker0_x", "b", 9, True, since=time.time() - 5) is True
+    assert helper.check_result("docker0_x", 9, True, since=time.time() - 5) is True
 
 
 @pytest.mark.parametrize("outcome", [0, 2, "oserror", "timeout"])
@@ -1041,7 +1072,7 @@ def test_check_result_keeps_waiting_while_the_pipeline_runs(dh, monkeypatch):
     helper_mod = _mod(helper)
     n = []
     monkeypatch.setattr(helper, "pipeline_running", lambda name: (n.append(1), True)[1])
-    assert helper.check_result("fw", "docker0_x", "b", 9, True, since=time.time()) is None
+    assert helper.check_result("docker0_x", 9, True, since=time.time()) is None
     assert len(n) == 2400 // helper.PIPELINE_CHECK_SECONDS
 
 
@@ -1058,7 +1089,7 @@ def test_giving_up_on_a_running_pipeline_is_a_timeout(dh, clean_env, caplog, mod
         os.utime(root / "scratch" / "5" / "result", (time.time() + 60,) * 2)
     clean_env.setattr(_mod(helper)["util"], "get_iid", lambda path, ip: 5)
     clean_env.setenv("FIRMAE_TIMEOUT_ANALYSIS_STEP", "1")      # not 75600 rounds
-    assert helper._run_core(0, mode, "b", "/fw/x.bin", "docker0_x") == ("docker0_x", 124)
+    assert helper._run_core(mode, "b", "/fw/x.bin", "docker0_x") == ("docker0_x", 124)
     assert caplog.messages[-1] == "[-] docker0_x: exit 124 (TIMEOUT): %s (log: scratch/5/x.bin.log)" % reported
 
 
@@ -1070,7 +1101,7 @@ def run_argv_of(dh, monkeypatch, privileged):
         monkeypatch.delenv(name, raising=False)
     if privileged is not None:
         monkeypatch.setenv("FIRMAE_DOCKER_PRIVILEGED", privileged)
-    helper.run_core(0, "-d", "auto", "/fw dir/x.bin", "docker0_x")
+    helper._run_core("-d", "auto", "/fw dir/x.bin", "docker0_x")
     return calls[0], helper.firmae_root
 
 
@@ -1115,7 +1146,7 @@ def test_env_names_come_right_after_run(dh, monkeypatch, privileged):
     if privileged:
         monkeypatch.setenv("FIRMAE_DOCKER_PRIVILEGED", privileged)
     monkeypatch.setenv("FIRMAE_DB_PORT", "5434")
-    helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+    helper._run_core("-d", "auto", "/fw/x.bin", "docker0_x")
     assert calls[0][4:6] == ["-e", "FIRMAE_DB_PORT"]
 
 
@@ -1165,13 +1196,13 @@ def test_apparmor_host_cannot_override_privilege_policy(dh, monkeypatch):
     for name in ("FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT", "FIRMAE_DOCKER_PRIVILEGED"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("FIRMAE_DOCKER_APPARMOR", "unconfined")
-    helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+    helper._run_core("-d", "auto", "/fw/x.bin", "docker0_x")
     run = calls[0]
     assert run[-5:] == ["--security-opt", "apparmor=unconfined", "--name", "docker0_x", "fcore"]
     calls.clear()
     monkeypatch.setenv("FIRMAE_DOCKER_PRIVILEGED", "1")
     with pytest.raises(_mod(helper)["DockerSetupError"], match="PRIVILEGED"):
-        helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+        helper._run_core("-d", "auto", "/fw/x.bin", "docker0_x")
     assert not calls
 
 
@@ -1287,20 +1318,14 @@ def clean_env(monkeypatch):
     return monkeypatch
 
 
-@pytest.mark.parametrize("value, expected", [
-    (None, None), ("", None), ("0", None), ("1", 1), ("8", 8), ("1024", 1024), ("0004", 4),
-])
-def test_max_parallel_accepts(dh, value, expected):
-    env = {} if value is None else {"FIRMAE_MAX_PARALLEL": value}
-    assert _mod(dh[0])["max_parallel"](env) == expected
-
-
-@pytest.mark.parametrize("value", ["1025", "-1", "+1", "1.5", "abc", " 2", "2 ", "2\n", "1e2",
-                                   "\u0663", "00000", "99999", "0x10"])
-def test_max_parallel_rejects(dh, value):
+def test_max_parallel_is_read_from_the_shared_settings(dh):
+    """Which values are good or bad: test_settings.py"""
     mod = _mod(dh[0])
-    with pytest.raises(mod["DockerSetupError"], match="FIRMAE_MAX_PARALLEL"):
-        mod["max_parallel"]({"FIRMAE_MAX_PARALLEL": value})
+    read = mod["settings"].max_parallel
+    assert mod["read_setting"](read, {"FIRMAE_MAX_PARALLEL": "8"}) == 8
+    with pytest.raises(mod["DockerSetupError"], match=r"^FIRMAE_MAX_PARALLEL must be a whole number from 1 to "
+                       r"1024 \(or unset/0 for no limit\), not '1025'\Z"):
+        mod["read_setting"](read, {"FIRMAE_MAX_PARALLEL": "1025"})
 
 
 @pytest.mark.parametrize("env, expected", [
@@ -1353,7 +1378,7 @@ def test_no_limit_variables_leave_the_run_argv_unchanged(dh, clean_env, value):
     if value is not None:
         for name in LIMIT_VARS[1:4]:               # FIRMAE_DOCKER_MEMORY, _CPUS, _PIDS
             clean_env.setenv(name, value)
-    helper.run_core(0, "-d", "auto", "/fw dir/x.bin", "docker0_x")
+    helper._run_core("-d", "auto", "/fw dir/x.bin", "docker0_x")
     assert calls[0] == default_argv(str(root))
 
 
@@ -1362,7 +1387,7 @@ def test_docker_limits_sit_before_the_container_name(dh, clean_env):
     clean_env.setenv("FIRMAE_DOCKER_MEMORY", "3g")
     clean_env.setenv("FIRMAE_DOCKER_CPUS", "1.5")
     clean_env.setenv("FIRMAE_DOCKER_PIDS", "400")
-    helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+    helper._run_core("-d", "auto", "/fw/x.bin", "docker0_x")
     run = calls[0]
     assert run[-11:] == ["--memory", "3g", "--memory-swap", "3g", "--cpus", "1.5",
                          "--pids-limit", "400", "--name", "docker0_x", "fcore"]
@@ -1375,7 +1400,7 @@ def test_docker_limits_cannot_enable_privileged_mode(dh, clean_env):
     clean_env.setenv("FIRMAE_DOCKER_PRIVILEGED", "1")
     clean_env.setenv("FIRMAE_DOCKER_PIDS", "400")
     with pytest.raises(_mod(helper)["DockerSetupError"], match="PRIVILEGED"):
-        helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+        helper._run_core("-d", "auto", "/fw/x.bin", "docker0_x")
     assert not calls
 
 
@@ -1391,7 +1416,7 @@ def test_invalid_docker_limit_starts_no_container(dh, clean_env):
     mod = _mod(helper)
     clean_env.setenv("FIRMAE_DOCKER_MEMORY", "lots")
     with pytest.raises(mod["DockerSetupError"], match="FIRMAE_DOCKER_MEMORY"):
-        helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+        helper._run_core("-d", "auto", "/fw/x.bin", "docker0_x")
     assert not [c for c in calls if c[:2] == ["docker", "run"]]
 
 
@@ -1794,6 +1819,22 @@ def test_exit_status_is_the_pipelines(dh, cli, registered, caplog, flag, result,
         assert ("killed by signal 9" if status == 137 else "the reason") in last[0]
 
 
+@pytest.mark.parametrize("late, code", [(200, 0), (400, 1)])
+def test_a_successful_run_may_end_long_after_its_result(dh, registered, monkeypatch, caplog, late, code):
+    """After the result the pipeline still stops QEMU and releases the image."""
+    helper, _, root = dh
+    registered("true")
+    clock = [0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+        if clock[0] >= late:
+            (root / "scratch" / "docker0_x.status").write_text("0\n")
+    monkeypatch.setattr(_mod(helper)["time"], "sleep", sleep)
+    assert helper._run_core("-c", "b", str(root / "x.bin"), "docker0_x") == ("docker0_x", code)
+    assert ("did not end within 300 s after its result" in caplog.text) == bool(code)
+
+
 def test_container_that_disappears_without_a_status_is_an_error(dh, cli, registered, monkeypatch, caplog):
     helper, _, _ = dh
     monkeypatch.setattr(_mod(helper)["docker_helper"], "pipeline_running", lambda self, name: False)
@@ -1887,7 +1928,7 @@ def test_background_run_leaves_log_and_exit_status(dh, tmp_path, name):
     helper, calls, root = dh
     (root / "run.sh").write_text('#!/bin/sh\nprintf "%s" "$3" > got\necho out; echo err >&2\nexit 50\n')
     (root / "run.sh").chmod(0o755)
-    helper._run_core(0, "-c", "d;link", "/fw/" + os.fsdecode(name), "docker0_x")
+    helper._run_core("-c", "d;link", "/fw/" + os.fsdecode(name), "docker0_x")
     argv = next(c for c in calls if c[:3] == ["docker", "exec", "-d"])[4:]
     argv = [os.fsencode(a).decode("utf-8", "replace").replace("/work/FirmAE", str(root)) for a in argv]
     subprocess.run(argv, cwd=tmp_path, check=True, timeout=30)
@@ -1903,7 +1944,7 @@ def test_exit_status_is_left_when_the_group_is_terminated(dh, tmp_path):
     helper, calls, root = dh
     (root / "run.sh").write_text("#!/bin/bash\ntrap 'sleep 0.3; exit 143' TERM\ntouch ready\nsleep 30 & wait\n")
     (root / "run.sh").chmod(0o755)
-    helper._run_core(0, "-c", "dlink", "/fw/x.bin", "docker0_x")
+    helper._run_core("-c", "dlink", "/fw/x.bin", "docker0_x")
     argv = next(c for c in calls if c[:3] == ["docker", "exec", "-d"])[4:]
     p = subprocess.Popen([a.replace("/work/FirmAE", str(root)) for a in argv], start_new_session=True)
     try:
@@ -1998,7 +2039,7 @@ def test_firmware_name_of_the_maximum_length_keeps_its_log(dh, registered):
     helper, _, root = dh
     helper.container_status = b"50\n"
     registered("false")
-    helper._run_core(0, "-c", "b", "/fw/" + "x" * 255, "docker0_x")
+    helper._run_core("-c", "b", "/fw/" + "x" * 255, "docker0_x")
     assert (root / "scratch" / "5" / "docker0_x.log").read_bytes() == helper.container_log
 
 
@@ -2024,7 +2065,7 @@ def test_planted_links_do_not_redirect_our_files(dh, registered, tmp_path_factor
         (work / name).symlink_to(outside / name)
     helper.container_status = b"50\n"
     registered("false")
-    code = helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x")[1]
+    code = helper._run_core("-c", "b", "/fw/x.bin", "docker0_x")[1]
     assert [p.read_text() for p in outside.iterdir()] == ["precious"] * 3
     assert code == 50
     assert (work / "fullname").read_text() == "/fw/x.bin\n" and not (work / "fullname").is_symlink()
@@ -2041,7 +2082,7 @@ def test_a_linked_image_directory_is_not_entered(dh, registered, tmp_path_factor
     (root / "scratch" / "5").rmdir()
     (root / "scratch" / "5").symlink_to(outside)
     helper.container_status = b"20\n"
-    code = helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x")[1]
+    code = helper._run_core("-c", "b", "/fw/x.bin", "docker0_x")[1]
     assert os.listdir(outside) == ["result"]
     assert code == 20
     assert not [m for m in caplog.messages if "emulation finished" in m]
@@ -2073,7 +2114,7 @@ def test_only_regular_files_are_read(dh, tmp_path_factory, no_hang, plant):
         else:
             path.symlink_to(outside if plant == "link" else "/dev/null")
     helper.pipeline_running = lambda name: False
-    assert helper.check_result("x.bin", "docker0_x", "b", 5, True, since=0) is None
+    assert helper.check_result("docker0_x", 5, True, since=0) is None
     assert helper.failed_steps(5) == "unknown"
     assert helper.read_status("docker0_x") is None
     assert helper.last_error(("docker0_x.log",), 50) == ""
@@ -2091,7 +2132,7 @@ def test_reads_are_bounded(dh, tmp_path, monkeypatch):
     assert read(str(tmp_path), "big", limit=4, tail=True) == b"tail"
     (root / "scratch" / "5" / "analysis_log").mkdir(parents=True)
     os.rename(tmp_path / "big", root / "scratch" / "5" / "result")
-    assert helper.check_result("x.bin", "docker0_x", "b", 5, True, since=0) is False
+    assert helper.check_result("docker0_x", 5, True, since=0) is False
     (root / "scratch" / "5" / "analysis_log" / "steps").write_text("nmap 1\n\x1b[2Jrsf 127\n" + "a 1\n" * 100000)
     failed = helper.failed_steps(5)
     assert failed.startswith("nmap (1), ?[2Jrsf (127), a (1)") and len(failed) < 10000

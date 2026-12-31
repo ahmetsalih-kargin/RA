@@ -1,13 +1,14 @@
 """Shared pytest fixtures for the FirmAE test suite.
 
 Layout:
-    tests/unit/         no root, no QEMU; pure Python or bash with stubbed commands
-    tests/integration/  (later phases) needs root and/or QEMU
-    tests/fixtures/     data captured from real runs (see tests/fixtures/README.md)
+    tests/unit/      no QEMU; pure Python or bash with stubbed commands (a few tests
+                     need root and are skipped without it)
+    tests/fixtures/  data captured from real runs (see tests/fixtures/README.md)
 """
 
 import os
 import platform
+import signal
 import sys
 from pathlib import Path
 
@@ -39,6 +40,21 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip_linux)
         if "root" in item.keywords and not is_root:
             item.add_marker(skip_root)
+
+
+@pytest.fixture(autouse=True)
+def process_state():
+    """Put the signal handlers and the umask back: some tests call a main() that sets them
+    for the whole process, which is pytest here, and later tests (nohup, file modes) see them."""
+    names = ("SIGINT", "SIGTERM", "SIGHUP", "SIGALRM")
+    handlers = {s: signal.getsignal(s) for s in (getattr(signal, n, None) for n in names) if s is not None}
+    umask = os.umask(0o077)         # there is no call that only reads it
+    os.umask(umask)
+    yield
+    os.umask(umask)
+    for signum, handler in handlers.items():
+        if handler is not None:     # None: not set by Python, signal.signal() refuses it
+            signal.signal(signum, handler)
 
 
 @pytest.fixture

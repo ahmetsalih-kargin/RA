@@ -499,13 +499,24 @@ class Extractor(object):
         if self.out_of_memory and not (self.kernel_done and self.rootfs_done):
             raise MemoryLimit()
 
+
+def connect_database(host):
+    """Same parameters as connect() in scripts/util.py. Not imported from there: this
+    program runs on its own, also as an account that may not read FirmAE's modules."""
+    import psycopg2                 # not needed without -sql
+    return psycopg2.connect(database="firmware",
+                            user="firmadyne",
+                            password=os.environ.get("FIRMAE_DB_PASSWORD", "firmadyne"),
+                            host=host,
+                            port=os.environ.get("FIRMAE_DB_PORT") or None)
+
+
 class ExtractionItem(object):
     """
     Class that encapsulates the state of a single item that is being extracted.
     """
 
-    # Maximum recursion breadth and depth
-    RECURSION_BREADTH = 10
+    # Maximum recursion depth
     RECURSION_DEPTH = 3
     database = None
 
@@ -526,12 +537,7 @@ class ExtractionItem(object):
 
         # Database connection
         if self.extractor.database:
-            import psycopg2
-            self.database = psycopg2.connect(database="firmware",
-                                             user="firmadyne",
-                                             password=os.environ.get("FIRMAE_DB_PASSWORD", "firmadyne"),
-                                             host=self.extractor.database,
-                                             port=os.environ.get("FIRMAE_DB_PORT") or None)
+            self.database = connect_database(self.extractor.database)
 
         # Checksum
         self.checksum = Extractor.io_md5(path)
@@ -870,13 +876,9 @@ class ExtractionItem(object):
         """
         real_path = os.path.realpath(self.item)
 
-#        print ("------ blacklist checking --------------")
-#        print (self.item)
-#        print (real_path)
         # First, use MIME-type to exclude large categories of files
         filetype = Extractor.magic(real_path.encode("utf-8", "surrogateescape"),
                                    mime=True)
-#        print (filetype)
         if filetype:
             if any(s in filetype for s in ["application/x-executable",
                                            "application/x-dosexec",
@@ -898,8 +900,6 @@ class ExtractionItem(object):
                 self.printf(">> Skipping: %s..." % filetype)
                 return True
 
-#        print (filetype)
-#        print ('-=----------------------------')
         # Finally, check for specific file extensions that would be incorrectly
         # identified
         black_lists = ['.dmg', '.so', '.so.0']
@@ -915,7 +915,6 @@ class ExtractionItem(object):
         If this file is of a known firmware type, directly attempt to extract
         the kernel and root filesystem.
         """
-        dir_name = module.extractor.directory
         desc = entry.description
         if 'header' in desc:
             # uImage
@@ -940,11 +939,6 @@ class ExtractionItem(object):
                         kernel = ExtractionItem(self.extractor, tmp_path,
                                                 self.depth, self.tag, self.debug)
                         return kernel.extract()
-                # elif "RAMDisk Image" in entry.description:
-                #     self.printf(">>>> %s" % entry.description)
-                #     self.printf(">>>> Skipping: RAMDisk / initrd")
-                #     self.terminate = True
-                #     return True
 
             # TP-Link or TRX
             elif not self.get_kernel_status() and \
@@ -1020,7 +1014,6 @@ class ExtractionItem(object):
         If this file contains a kernel version string, assume it is a kernel.
         Only Linux kernels are currently extracted.
         """
-        dir_name = module.extractor.directory
         desc = entry.description
         if 'kernel' in desc:
             if self.get_kernel_status(): return True
@@ -1080,7 +1073,6 @@ class ExtractionItem(object):
         if 'filesystem' in desc or 'archive' in desc or 'compressed' in desc:
             if dir_name:
                 self.printf(">> Recursing into %s ..." % desc)
-                count = 0
                 for root, dirs, files in os.walk(dir_name):
                     # sort both descending alphabetical and increasing
                     # length
@@ -1101,11 +1093,6 @@ class ExtractionItem(object):
                             files.insert(0, orig)
 
                     for filename in files:
-#                        if count > ExtractionItem.RECURSION_BREADTH:
-#                            self.printf(">> Skipping: recursion breadth %d"\
-#                                % ExtractionItem.RECURSION_BREADTH)
-#                            return False
-
                         path = os.path.join(root, filename)
                         if os.path.islink(path) or not os.path.isfile(path):
                             continue
@@ -1117,19 +1104,11 @@ class ExtractionItem(object):
                         if new_item.extract():
                             if self.update_status():
                                 return True
-
-                        count += 1
         return False
 
 def psql_check(psql_ip):
     try:
-        import psycopg2
-        conn = psycopg2.connect(database="firmware",
-                                user="firmadyne",
-                                password=os.environ.get("FIRMAE_DB_PASSWORD", "firmadyne"),
-                                host=psql_ip,
-                                port=os.environ.get("FIRMAE_DB_PORT") or None)
-        conn.close()
+        connect_database(psql_ip).close()
         return True
 
     except Exception as e:

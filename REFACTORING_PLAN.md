@@ -4,7 +4,7 @@
 > *plandır*, yapılanın kaydı değildir); gerçek durum bu başlıktaki iki tabloda. Kod `refactor/hardening`
 > dalında HEAD `d9aaee7` (commit edilmiş, `origin/refactor/hardening`'e push edilmiş); bu belgedeki 2.10, 5.1 ve 4.2 satırları
 > ise çalışma ağacındaki **commit edilmemiş** değişikliklere dayanır.
-> O tarihteki birim test sayısı: **1076** (WSL Ubuntu 24.04, Python 3.12, root değil). 30 Aralık 2026'da son kodla **4.079** test geçti. Ayrıntılı kanıt: `TEST_REPORT.md`,
+> O tarihteki birim test sayısı: **1076** (WSL Ubuntu 24.04, Python 3.12, root değil). Kod temizliğinden önce **4.079** (30 Aralık 2026), sonra **4.198** (31 Aralık 2026) test geçti. Ayrıntılı kanıt: `TEST_REPORT.md`,
 > değişiklikler: `CHANGELOG.md`.
 
 ## Adım bazında dürüst durum (kodla karşılaştırılarak)
@@ -18,7 +18,7 @@ DOĞRULANMADI = kod var ama gerçek çalıştırmada denenmedi.
 | 0.2, 0.3 | TAMAM | Temel çizgi ve Ctrl-C / bozuk firmware senaryoları ölçüldü (`TEST_REPORT.md` Faz 0, Faz 3) |
 | 0.4 | YOK | ARM `virt`'te ttyS1/`/tmp/qemu.IID.S1` çalışıyor mu sorusu **hiç yanıtlanmadı** |
 | 1.1, 1.2 | TAMAM | `tests/conftest.py`, `tests/fixtures/`, `test_network_parse.py` |
-| 1.3 | KISMEN | Plandaki `test_qemu_argv.py` yok; karşılığı `test_qemu_cmd.py` + `test_config_and_initial_qemu.py` |
+| 1.3 | KISMEN | Son emülasyon `test_qemu_cmd.py`, ilk emülasyon `test_config_and_initial_qemu.py` ve `test_qemu_py.py` içinde |
 | 1.4 | TAMAM | ShellCheck raporu (`TEST_REPORT.md` Faz 1) |
 | (Faz 1) `tests/integration/` | YOK | root gerektiren testler için dizin yok |
 | 2.1, 2.2, 2.6, 2.8, 2.9, 2.11, 2.12 | TAMAM | Birim testli |
@@ -59,9 +59,9 @@ DOĞRULANMADI = kod var ama gerçek çalıştırmada denenmedi.
 | 0 Ölçüm | **kısmen** | 0.4 yanıtsız; `install.sh` koşulmadı |
 | 1 Test iskeleti | **kısmen** | Kapsam: ağ çıkarımı, QEMU komutları, yaşam döngüsü, boru hattı, kilitler, ikinci tur ve Faz 6.1 testleri (**1076 test**; ilk tamamlanışta 181). `tests/integration/` (root gerektiren) **yok** |
 | 2 Güvenlik/işlevsel | ✅ 2.1–2.4, 2.6–2.12; **2.5, 2.3 kısmen/doğrulanmadı** | 2.10 tamam (5.1'in dinamik portlarıyla birlikte) |
-| 3 Süreç/kaynak | **kısmen** | `firmae.config`, `scripts/procgroup.py`, `qemu_pids`, firmware ve IID kilitleri, `firmae/limits.py`, `slots.py`, `lockprune.py` uygulandı. Ayrı `proc/resources` paketi yok. |
+| 3 Süreç/kaynak | **kısmen** | `firmae.config`, `scripts/procgroup.py`, `qemu_pids`, firmware ve IID kilitleri, `firmae/limits.py`, `slots.py`, `lockprune.py`, `settings.py` (ortak ayarlar) uygulandı. Ayrı `proc/resources` paketi yok. |
 | 4 Python orkestrasyonu | **kısmen** | ✅ 4.1, 4.2 (gerçek QEMU ile TAP modunda ölçüldü, 2026-11-17), 4.3 (asgari: `firmae/image.py`, aynı dış araçlar), 4.4 (asgari: `emulation.conf` + statik `emulate.sh`, Bash üretimi yok), 4.5 (`firmae/check.py`) — üçü de 2026-11-17'de gerçek emülasyonla ölçüldü; 4.6'nın orkestrasyon kısmı ve 4.7'nin kilit/zaman aşımı kısmı. ❌ tam Python başlatıcı ve yerel loop/mount/`tarfile` (4.3/4.4 seçenek B), ❌ `stages/`/`arch.py`/`modes.py`, ❌ metrikler (`systemd-run` sınırları sonradan eklendi) |
-| 5 Ağ izolasyonu | **kısmen** | 5.1 (DHCP `hostfwd` dinamik loopback portları; analiz araçları hâlâ eski varsayımda), 5.2, 5.3 (symlink yok), 5.4 (iptables). **DHCP modu gerçek testsiz**, L2 (ARP) kapsam dışı; TAP adları ve güvenlik duvarı etiketi artık kurulum yolu ile IID'den türetilir |
+| 5 Ağ izolasyonu | **kısmen** | Konuk adresi kuralı `firmae/guestaddr.py` içinde. 5.1 (DHCP `hostfwd` dinamik loopback portları; analiz araçları hâlâ eski varsayımda), 5.2, 5.3 (symlink yok), 5.4 (iptables). **DHCP modu gerçek testsiz**, L2 (ARP) kapsam dışı; TAP adları ve güvenlik duvarı etiketi artık kurulum yolu ile IID'den türetilir |
 | İkinci sağlamlaştırma turu (2026-11-16, plan dışı) | ✅ | İki tur + bağımsız denetim: `SECURITY.md` S19-S25 (seri logdan komut enjeksiyonu P0 dahil), kilitler, zaman aşımları, sınırlar, `tar2db`/`util`/`extractor`/`docker-helper` hata yönetimi. Commit edilmiş ve push edilmiştir. Ayrıntı: `CHANGELOG.md`, `TEST_REPORT.md` |
 | **6 Peripheral (Problem 1)** | **kısmen** | 6.1 + seri log kanıtı **uygulandı ve iki firmware ile gerçek koşuda doğrulandı (2026-11-17)** (profil bilgi amaçlıdır, emülasyon sonucunu etkilemez); 6.2 (komut satırı izi) ve 6.3 (asgari `firmae.hwreport`) **uygulandı, birim testli** (gerçek firmware setinde rapor çalıştırılmadı); 6.4 (`libhwmock`) **opt-in uygulandı** (2026-12-02/03, `FIRMAE_HWMOCK=1`, varsayılan kapalı; watchdog gerçek firmware'de ölçüldü, gpio/i2c/spi doğrulanmadı); 6.5 (kernel kanca kayıt hataları) açık |
 | **7 Bağımlılık/kurulum** | **kısmen (grup 3 + grup 4, 2026-11-18)** | Yapıldı: hash'ler dolu + `strict` varsayılan, requests/urllib3/psycopg2 yükseltmesi (Python ≥ 3.10), Docker tabanı `ubuntu:24.04`, `--privileged`'sız Docker (S7 kısmen), `FIRMAE_DB_PORT`, çıkarım/Chrome kullanıcısı (S9/S11; önce opt-in, sonra varsayılan). `install.sh` indirmeleri 4 Aralık'ta imzalı APT depolarına ve özet denetimine taşındı, chromedriver 2.38 kaldırıldı. Kalan 73 zafiyet kaydının paketleri 4 Aralık'ta güncellendi (SECURITY.md S16). **Yapılmayanlar:** `install.sh` gerçek koşusu; Docker'da paralel konteyner; AppArmor'lu yerel host |
@@ -121,7 +121,7 @@ sudo apt install -y python3-venv python3-pip qemu-system-arm qemu-system-mips qe
 |---|---|---|
 | 1.1 | `tests/conftest.py`, `tests/fixtures/` | pytest iskeleti; root/QEMU yoksa testler gerekçeli SKIP |
 | 1.2 | `tests/unit/test_network_parse.py` | `makeNetwork.py` saf parse fonksiyonları için karakterizasyon testleri (bugünkü çıktıyı kilitler) |
-| 1.3 | `tests/unit/test_qemu_argv.py` | Bugünkü 4 QEMU komutunun beklenen argümanları (Faz 4 için referans) |
+| 1.3 | `tests/unit/test_qemu_cmd.py` | Bugünkü 4 QEMU komutunun beklenen argümanları (Faz 4 için referans) |
 | 1.4 | — | `shellcheck` raporu (yalnızca rapor, düzeltme yok) |
 
 Karar gerekiyor: `pytest==6.2.4` Python 3.12 ile uyumlu değil (beklenen; Faz 0'da
@@ -235,7 +235,7 @@ Karar/onay bekleyenler (Faz 6.5 de ayrıca onay bekler). Grup 4'ten sonra **kala
   - Aynı tarayıcıdaki başka bir yerel web uygulaması panel oturumunu kapatabilir (SECURITY.md S39).
   - Panelden debug kullanılabilir bir konsol açmaz.
   - Terminaldeki `-d` konsolu DIR-868L (`armel`) üzerinde komutlara yanıt vermez.
-  - Bu turun değişiklikleriyle Docker'da `-er`, `-ed`, sonuna kadar süren bir dizin veya `.list` koşusu, paneldeki Docker işleri ve WNAP320 ile DIR-868L dışındaki firmware'ler denenmedi. `.list` koşusu yalnızca başlatılıp durduruldu. `-ec` ve `-ea` koşuları 26 Aralık'ta iki firmware ile [yapıldı](TEST_REPORT.md#26-aralık-2026--orta-ve-düşük-öncelikli-bulgular).
+  - 26 Aralık turunda ve sonrasında Docker'da `-ed`, sonuna kadar süren bir dizin veya `.list` koşusu, paneldeki Docker işleri ve WNAP320 ile DIR-868L dışındaki firmware'ler denenmedi. `.list` koşusu yalnızca başlatılıp durduruldu. `-ec` ve `-ea` koşuları 26 Aralık'ta iki firmware ile [yapıldı](TEST_REPORT.md#26-aralık-2026--orta-ve-düşük-öncelikli-bulgular). Kod temizliğinden sonra, 31 Aralık'ta `-ec`, `-ea` ve `-er` yalnızca WNAP320 ile [yapıldı](TEST_REPORT.md#30-aralık-2026--kod-temizliği-ve-testler).
   - Fuzzer: `dlink_asp` türündeki başarısız bir giriş fark edilmez.
   - Fuzzer: Yaklaşık dokuz veya daha çok açık port varsa son port denetimleri konuk sınırını aşabilir. Analiz o zaman fuzzer kendisi bitmeden `guest 50` ile durdurulur.
   - Kesilen bir `-a` koşusundan sonra önceki koşunun `fuzzer_log_*` dosyaları kalabilir. Hangi adımların çalıştığını `steps` gösterir.
@@ -249,6 +249,17 @@ Karar/onay bekleyenler (Faz 6.5 de ayrıca onay bekler). Grup 4'ten sonra **kala
   - `tests/unit/test_install_scripts.py::test_chrome_rejects_other_signing_keys_before_install` geride bir `gpg-agent` süreci bırakır. Düşük önceliklidir ve yalnızca testi etkiler.
   - `test_pipeline_owner.py` ve `test_analysis_step_limit.py` içindeki bir test, hazırlık kodları nedeniyle root ile başarısız olur. Normal kullanıcıyla geçerler. Başka testler de root ile başarısız olur ([test raporu](TEST_REPORT.md#26-aralık-2026--orta-ve-düşük-öncelikli-bulgular)).
   - `test_initializer_sandbox.py::test_no_profile_dir_no_user_data_dir` root ile başarısız olur, çünkü test başka bir kullanıcıya geçmez. Kod Chrome'u root ile başlatmayı doğru biçimde reddeder.
+  - Çıkarıcı, kök dizinde bağ: Bir arşivin en üst düzeyinde, ana makinedeki dolu bir dizini gösteren sembolik bağ varsa (örneğin `tmp -> /tmp`) binwalk 2.3.4 `IndexError` verir ve o taramanın bütün sonucu kaybolur. Bir tar arşiviyle yeniden üretildi. cpio için yalnızca koddan şüphelenildi. Bu hatanın testi yoktur.
+  - Çıkarıcı, TP-Link başlığı: binwalk sayıları ondalık yazar, `extractor.py` onaltılık okur. Doğrudan kesme bu yüzden reddedilir veya yanlış yeri keser. Bugünkü davranış `test_extractor.py` içinde kayıtlıdır.
+  - Çıkarıcı, üç parçalı TRX: Başlığın uzunluğu iki kez eklenir. Çekirdek 28 bayt uzun olur, kök dosya sistemi ilk 28 baytı eksik kesilir. Testte kök dosya sistemi, dosyanın tamamı açılırken yine bulundu. Bugünkü davranış `test_extractor.py` içinde kayıtlıdır.
+  - `extractor.py`, yinelenen Zlib sonuçlarını atlayan koşulda `Zlib comparessed data` arar. Bu yazım hatası nedeniyle koşul hiç sağlanmaz.
+  - `extractor.py` içindeki `ExtractionItem.terminate` hiçbir yerde `True` yapılmaz.
+  - `sources/scraper/firmware/pipelines.py` veritabanına kendi bağlantı koduyla bağlanır.
+
+**Kod temizliği (30 Aralık 2026).** Yukarıdaki açık maddelerin hiçbirini kapatmaz, son altısı bu sırada bulundu. Ayrıntı [değişiklik geçmişinde](CHANGELOG.md#30-aralık-2026--kod-temizliği-ve-testler), sonuçlar [test raporundadır](TEST_REPORT.md#30-aralık-2026--kod-temizliği-ve-testler).
+
+- **Yapıldı:** Kullanılmayan kod kaldırıldı. Ortak ayarlar `firmae/settings.py`, konuk adresi kuralı `firmae/guestaddr.py` içine alındı. Veritabanına `getArch.py` ve `tar2db.py`, `scripts/util.py` üzerinden bağlanır. Windows'ta panelin günlükleri kesmesi giderildi. Denetimin gösterdiği boşluklar için testler eklendi.
+- **Bilerek bırakıldı:** `makeNetwork.py` ve `extractor.py` içindeki büyük işlevler ile `fuzzer.py` içindeki `get_information` ve `probe_port` bölünmedi.
 
 **Karara bağlananlar (grup 4):** hash'ler dolduruldu ve varsayılan `strict`; Python ≥ 3.10; Docker tabanı `ubuntu:24.04`; `--privileged` yerine daraltılmış mod (önce varsayılan, sonra tek seçenek).
 

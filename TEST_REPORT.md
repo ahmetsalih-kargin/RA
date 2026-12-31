@@ -1,6 +1,47 @@
 # FirmAE Test Raporu
 
+## 30 Aralık 2026 — Kod temizliği ve testler
+
+Bu bölüm `4524763` kaydından sonraki [temizlik](CHANGELOG.md#30-aralık-2026--kod-temizliği-ve-testler) içindir.
+
+**Testlerin denetimi.** Testlerin hataları yakalayıp yakalamadığını görmek için temizlikten önceki koda 38 hata bilerek ve tek tek kondu. Testler 22'sini yakaladı, 16'sını fark etmedi. Fark edilmeyenlerin 4'ü zararsızdı. Test eklenen yerlerde hatalar yeniden kondu ve bu kez yakalandı.
+
+**Bulunan test hatası.** Bazı testler sinyal işleyicilerini ve umask değerini bütün pytest süreci için değiştiriyordu. `test_gui_login::test_nohup_is_respected`, aynı süreçte `test_extractor` dosyasından sonra çalışınca bu yüzden başarısız oluyordu ve düz bir `python3 -m pytest` çağrısı hatayla bitiyordu. `tests/conftest.py` içindeki `process_state` artık her testten sonra bu değerleri geri yükler.
+
+| Alan | Eklenen veya değişen testler |
+| --- | --- |
+| Çıkarıcı | `test_extractor.py` içinde 40 yeni durum. Bunların bir bölümü gerçek binwalk'u küçük, yapay imajlar üzerinde çalıştırır. |
+| QEMU ağ argümanları | Kaldırılan işlevler yerine gerçek `scripts/emulate.sh` betiğinin taklit bir QEMU'ya verdiği argümanlar denetlenir. |
+| Panel | Sembolik bağlar, gövde sınırı, README dosyasının silinememesi, günlük ve konteyner yolları HTTP üzerinden, `0x1A` ve satır sonları içeren günlük. |
+| Docker yardımcısı | Sonuçtan çok sonra gelen çıkış durumu. Panelin ayarlarının konteynere ulaşması. |
+| Bash ve Python eşitliği | Yönlendirilen portların denetimi (`test_check_py.py`) ve konuk adresleri (`test_network_parse.py`) iki dilde aynı durumlarla sınanır. |
+| Ortak ayarlar | Yeni `test_settings.py`. |
+
+Artık var olmayan kodu veya eski hataları anlatan testler kaldırıldı.
+
+**Bilinen hatalar.** Yeni testler yazılırken çıkarıcıda eskiden beri var olan üç hata bulundu. Giderilmediler ve [açık listede](REFACTORING_PLAN.md) yazılıdırlar. TP-Link başlığı ile üç parçalı TRX hatalarının bugünkü davranışı `characterization` işaretli testlerle kayıtlıdır. Sembolik bağ hatası bir tar arşiviyle yeniden üretildi, testi yoktur.
+
+| Birim testleri | Sonuç |
+| --- | --- |
+| Tam birim paketi (WSL, root değil) | 4.198 test geçti, 26 test atlandı, başarısız test yok. Paket 31 Aralık 2026'da hem parçalara bölünerek hem de tek süreçte düz `python3 -m pytest` ile çalıştırıldı (tek süreç 863 saniye). İki sonuç aynıydı. |
+| Panel ve ortak ayar testleri, Windows kopyasında | 277 test geçti, 21 test atlandı, başarısız test yok. |
+
+**Gerçek emülasyon.** 31 Aralık 2026'da Docker Desktop ve WSL ile `WNAP320_V2.0.3` üzerinde üç koşu yapıldı. Temizlenmiş kodun commit öncesi hali kullanıldı, birim testleri de aynı kodla yapıldı. `fcore:24.04` 26 Aralık'ta derlenen imajdı, yeniden derlenmedi. Konuk NVRAM kütüphaneleri, yalnızca test kopyasında bulunan yeni derlenmiş sürümlerdi. Veritabanı WSL'deydi.
+
+| Gerçek koşu (Docker) | Sonuç |
+| --- | --- |
+| `-ec` WNAP320, yeni imaj | Çıkış kodu 0, 419 saniye. `ping` ve `web` `true`. Mimari `mipseb`, adres `192.168.0.100`. |
+| `-ea` WNAP320 | Çıkış kodu 0, 185 saniye, `result=partial`. `initializer`, `nmap`, `fuzzer_ci` ve `fuzzer_bof` 0, `rsf` 127. RouterSploit kurulu değildi. `ci` ve `bof` günlüklerinin her birinde 12 `[+]` satırı var, önceki koşulardaki sayıyla aynı. Satırların içeriği bu koşuda ayrıca incelenmedi. Açık portlar 22, 80 ve 443. |
+| `-er` WNAP320 | Web yaklaşık 40. saniyede HTTP 200 verdi. Konsoldan `exit` ile çıkıldı, çıkış kodu 0. |
+| Kalıntı | Koşulardan sonra FirmAE konteyneri, TAP aygıtı veya QEMU süreci kalmadı. |
+
+**Yarıda kalan denemeler.** 30 Aralık'ta aynı koşu üç kez denendi. Bilgisayardaki boş bellek 1.200 MB'ın altına indiği için test betiği üçünü de durdurdu. Çıkış kodu 130 oldu, FirmAE konteyneri veya QEMU süreci kalmadı. TAP aygıtı bu üç koşuda doğru denetlenmedi. Koşular bilgisayar yeniden başlatıldıktan sonra tamamlandı.
+
+**Kapsam sınırı.** Bu sürümle şunlar denenmedi: DIR-868L, `-ed`, boot modu (`./run.sh -b`), Docker olmadan doğrudan WSL koşusu, donanım taklidi (`FIRMAE_HWMOCK=1`) açıkken gerçek koşu ve RouterSploit.
+
 ## 26 Aralık 2026 — Orta ve düşük öncelikli bulgular
+
+> Bu bölümdeki "son kod" `4524763` kaydıdır. Sonraki temizlikte burada değişmediği yazılan dosyalar da değişti (yukarıdaki bölüm).
 
 Bu bölüm [SECURITY.md](SECURITY.md) içindeki S39-S47 düzeltmeleri ve aynı günkü [diğer değişiklikler](CHANGELOG.md) içindir.
 
@@ -496,6 +537,9 @@ darboğaz CPU değil, ağ çıkarımındaki sabit bekleme süreleri (`TIMEOUT=36
 sudo apt install python3-pytest      # Ubuntu 24.04: pytest 7.4.4
 python3 -m pytest                    # Linux/WSL, LF satır sonlu bir checkout'ta
 ```
+
+(30 Aralık 2026: Bu düz çağrı bir süre `test_gui_login::test_nohup_is_respected` testinde başarısız oluyordu.
+Nedeni ve düzeltmesi bu raporun başındadır.)
 
 `linux` işaretli testler bash script'lerini çalıştırır. Bu yüzden Windows'ta veya CRLF ile
 checkout edilmiş bir kopyada nedeni yazılarak SKIP edilir.
@@ -1092,7 +1136,7 @@ argv'yi çalıştırdığını (Bash↔Python eşdeğerliği), (c) sahte QEMU'nu
 | WNAP320 (MIPS eb; 20 satır, 11'i `ntpclient` port 0) | tcp 80, 443, 22; udp 161, 137, 138 |
 
 Atılanlar: port 0 (mDNSResponder, arpmonitor, ntpclient), geçici aralık >= 32768 (fakedns:63481, httpd:49152) ve tekrarlar. Test:
-`tests/unit/test_network_parse.py` (`REAL_PORTS`). `tests/unit/test_dhcp_ports.py`: iki `inet_bind` biçimi, sınırlar, `chooseHostPorts`/`hostfwdBlock`, `scratch/<IID>/hostfwd` biçimi (run.sh'nin `-netdev` satırlarından geri okunur), `check_emulation.sh` DHCP dalı ve `hostfwd_check.sh` (yabancı dinleyici, yaşamayan emülasyon, `ss` yok durumları); `tests/unit/test_run_mode_dhcp.py`: `run_mode.sh` DHCP dalları (analyze 60, debug 50, run).
+`tests/unit/test_network_parse.py` (`REAL_PORTS`). `tests/unit/test_dhcp_ports.py`: iki `inet_bind` biçimi, sınırlar, `chooseHostPorts`/`hostfwdBlock`, `scratch/<IID>/hostfwd` biçimi (bugün `emulation.conf` içindeki `HOSTFWD` kayıtlarından geri okunur), `check_emulation.sh` DHCP dalı (bugün `firmae/check.py` ve `firmae/hostfwd.py`) ve `run_mode.sh` için `hostfwd_check.sh` (yabancı dinleyici, yaşamayan emülasyon, `ss` yok durumları); `tests/unit/test_run_mode_dhcp.py`: `run_mode.sh` DHCP dalları (analyze 60, debug 50, run).
 
 ### D) TAP modunda üretilen `run.sh` değişmedi
 

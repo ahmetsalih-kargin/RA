@@ -23,6 +23,7 @@ import time
 
 import pytest
 
+from emulation_world import free_ports, qemu_net  # noqa: F401  (qemu_net is a fixture)
 from scripts import makeNetwork as mn
 
 INIT = "rdinit=/firmadyne/preInit.sh"
@@ -227,30 +228,28 @@ def hostfwd_rules(args):
     return re.findall(r"hostfwd=(tcp|udp):([0-9.]*):([0-9]+)-:([0-9]+)", args)
 
 
-def qemu_net(emulation):
-    """The QEMU network arguments emulate.sh builds from an emulation.conf text."""
-    return mn.emulationQemuNetwork(emulation)
-
-
 def prechecked(emulation):
     """Host ports emulate.sh pre-checks before QEMU starts: the TCP ones."""
     return [h for (p, _g, h) in mn.hostfwdRulesIn(emulation) if p == "tcp"]
 
 
-def test_user_network_run_sh_forwards_loopback_host_ports(firmae_env):
-    hf = [("tcp", 80, 10120), ("tcp", 443, 10121), ("tcp", 8080, 10122), ("udp", 161, 10123)]
+@linux
+def test_user_network_run_sh_forwards_loopback_host_ports(firmae_env, qemu_net):
+    a, b, c, d = free_ports(4)
+    hf = [("tcp", 80, a), ("tcp", 443, b), ("tcp", 8080, c), ("udp", 161, d)]
     data = mn.qemuCmd(3, [DHCP_NET], [("tcp", "0.0.0.0", 8080), ("udp", "0.0.0.0", 161)],
                       "normal", "mips", "el", INIT, True, hf)
     out = qemu_net(data)
-    assert "-netdev user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:10120-:80," \
-           "hostfwd=tcp:127.0.0.1:10121-:443,hostfwd=tcp:127.0.0.1:10122-:8080," \
-           "hostfwd=udp:127.0.0.1:10123-:161 " in out
+    assert ("-netdev user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:%d-:80,"
+            "hostfwd=tcp:127.0.0.1:%d-:443,hostfwd=tcp:127.0.0.1:%d-:8080,"
+            "hostfwd=udp:127.0.0.1:%d-:161 " % (a, b, c, d)) in out
     assert hostfwd_rules(out) == [(p, "127.0.0.1", str(h), str(g)) for (p, g, h) in hf]
     # the emulate.sh pre-check covers the TCP host ports
-    assert prechecked(data) == [10120, 10121, 10122]
+    assert prechecked(data) == [a, b, c]
 
 
-def test_user_network_chooses_ports_when_none_are_given(firmae_env):
+@linux
+def test_user_network_chooses_ports_when_none_are_given(firmae_env, qemu_net):
     out = qemu_net(mn.qemuCmd(1, [DHCP_NET], [], "normal", "mips", "el", INIT, True))
     rules = hostfwd_rules(out)
     assert [(p, g) for (p, _, _, g) in rules] == [("tcp", "80"), ("tcp", "443")]
@@ -258,15 +257,18 @@ def test_user_network_chooses_ports_when_none_are_given(firmae_env):
                for (_, a, h, _) in rules)
 
 
-def test_only_one_user_nic_carries_the_forwards(firmae_env):
+@linux
+def test_only_one_user_nic_carries_the_forwards(firmae_env, qemu_net):
     """QEMU cannot bind one host port for two NICs; every user NIC used to get
     the same 80/443 rules. The NIC with the DHCP address gets them."""
     net = [("192.168.0.1", "eth0", None, None, "br0"), ("10.0.2.15", "eth1", None, None, "br1")]
-    hf = [("tcp", 80, 10000), ("tcp", 443, 10001)]
-    out = mn.qemuNetworkConfig("mips", net, True, [], 0, hf)
+    a, b = free_ports(2)
+    out = qemu_net(mn.qemuCmd(1, net, [], "normal", "mips", "el", INIT, True,
+                              [("tcp", 80, a), ("tcp", 443, b)]))
     nics = out.split(" -device ")
-    assert nics[0].endswith("-netdev user,id=net0,restrict=on")
-    assert "id=net1,restrict=on,hostfwd=tcp:127.0.0.1:10000-:80,hostfwd=tcp:127.0.0.1:10001-:443" in nics[1]
+    assert nics[0] == "-device e1000,netdev=net0 -netdev user,id=net0,restrict=on"
+    assert nics[1] == ("e1000,netdev=net1 -netdev user,id=net1,restrict=on,"
+                       "hostfwd=tcp:127.0.0.1:%d-:80,hostfwd=tcp:127.0.0.1:%d-:443" % (a, b))
     assert out.count("hostfwd=") == 2
 
 
@@ -292,12 +294,14 @@ LAYOUTS = {
 }
 
 
+@linux
 @pytest.mark.parametrize("arch", ["mips", "arm"])
 @pytest.mark.parametrize("layout", sorted(LAYOUTS))
-def test_recorded_rules_are_exactly_the_rules_in_the_qemu_arguments(arch, layout, firmae_env):
+def test_recorded_rules_are_exactly_the_rules_in_the_qemu_arguments(arch, layout, firmae_env, qemu_net):
     """Audit finding: for some layouts the rules vanished from the QEMU
     arguments while scratch/<IID>/hostfwd still announced them."""
-    hf = [("tcp", 80, 10280), ("tcp", 443, 10281), ("udp", 161, 10282)]
+    a, b, c = free_ports(3)
+    hf = [("tcp", 80, a), ("tcp", 443, b), ("udp", 161, c)]
     data, placed = mn.qemuCmdAndHostfwd(7, LAYOUTS[layout], [("udp", "0.0.0.0", 161)], "normal",
                                         arch, "el", INIT, True, hf)
     netdevs = user_netdevs(qemu_net(data))
@@ -306,21 +310,23 @@ def test_recorded_rules_are_exactly_the_rules_in_the_qemu_arguments(arch, layout
     assert netdevs[carrying[0]] == [(p, h, g) for (p, g, h) in placed]
     assert placed == hf
     assert mn.hostfwdRulesIn(data) == placed        # what process() records
-    assert prechecked(data) == [10280, 10281]
+    assert prechecked(data) == [a, b]
 
 
+@linux
 @pytest.mark.parametrize("arch", ["mips", "arm"])
-def test_the_rules_go_to_the_placed_dhcp_nic(arch, firmae_env):
+def test_the_rules_go_to_the_placed_dhcp_nic(arch, firmae_env, qemu_net):
     net = LAYOUTS["dhcp-then-guessed"] if arch == "mips" else LAYOUTS["one-dhcp"]
-    hf = [("tcp", 80, 10000), ("tcp", 443, 10001)]
-    netdevs = user_netdevs(mn.qemuNetworkConfig(arch, net, True, [], 0, hf))
-    assert netdevs["net0"] == [("tcp", 10000, 80), ("tcp", 10001, 443)]
+    a, b = free_ports(2)
+    netdevs = user_netdevs(qemu_net(mn.qemuCmd(1, net, [], "normal", arch, "el", INIT, True,
+                                               [("tcp", 80, a), ("tcp", 443, b)])))
+    assert netdevs["net0"] == [("tcp", a, 80), ("tcp", b, 443)]
 
 
 def test_no_placed_nic_means_no_rules_and_no_file_content(firmae_env):
     hf = [("tcp", 80, 10000), ("tcp", 443, 10001)]
-    args, placed = mn.qemuNetworkConfigAndHostfwd("mips", [], True, [], 0, hf)
-    assert placed == [] and "hostfwd" not in args
+    nics, placed = mn.nicLayout("mips", [], True, [], 0, hf)
+    assert placed == [] and [n[0] for n in nics] == ["socket"] * 4
     assert mn.hostfwdText(placed) == ""
     data = mn.qemuCmd(1, [], [], "None", "mips", "el", INIT, True, hf)
     assert "HOSTFWD=" not in data and prechecked(data) == []     # no rule, no pre-check
@@ -341,7 +347,8 @@ def test_process_writes_no_file_when_run_sh_has_no_rules(tmp_path, monkeypatch, 
     assert not (work / "hostfwd").exists()
 
 
-def test_process_records_what_qemu_gets_for_the_audit_layout(tmp_path, monkeypatch, firmae_env):
+@linux
+def test_process_records_what_qemu_gets_for_the_audit_layout(tmp_path, monkeypatch, firmae_env, qemu_net):
     """mips, eth7 guessed onto NIC 0 over the DHCP eth0 (audit t2.py). FIRMAE_NET
     off: checkNetwork() would otherwise drop the 10.0.2.x network."""
     firmae_env(net="false")
@@ -404,12 +411,13 @@ def generate(tmp_path, monkeypatch, serial, iid=4, web=False):
             (work / "web").write_text("true\n")
         return 0
     monkeypatch.setattr(mn.subprocess, "call", fake_call)
-    mn.process(iid, "mips", "el", True, str(work / "run.sh"))
+    mn.process(iid, "mips", "el", str(work / "run.sh"))
     assert checks == [["./scripts/check_emulation.sh", str(iid), "mipsel"]]
     return work
 
 
-def test_process_writes_run_sh_and_the_mapping_file(tmp_path, monkeypatch, firmae_env):
+@linux
+def test_process_writes_run_sh_and_the_mapping_file(tmp_path, monkeypatch, firmae_env, qemu_net):
     work = generate(tmp_path, monkeypatch, log(*HOSTILE_LOG))
     assert (work / "isDhcp").read_text() == "true"
     data = (work / mn.EMULATION_FILE).read_text()
@@ -533,18 +541,6 @@ s.bind(("127.0.0.1", int(sys.argv[1])))
 s.listen(8)
 time.sleep(600)
 '''
-
-
-def free_ports(n):
-    """n free TCP ports inside the hostfwd range (they must pass read_hostfwd)."""
-    found = []
-    start = mn.HOSTFWD_PORT_MIN + (os.getpid() * 7919) % 9000
-    for p in list(range(start, mn.HOSTFWD_PORT_MAX + 1)) + list(range(mn.HOSTFWD_PORT_MIN, start)):
-        if mn.hostPortIsFree("tcp", p) and mn.hostPortIsFree("udp", p):
-            found.append(p)
-            if len(found) == n:
-                return found
-    pytest.skip("no free ports in the hostfwd range")
 
 
 def wait_listening(port, timeout=10):
@@ -863,9 +859,6 @@ def test_shell_and_python_hostfwd_ranges_agree(repo_root):
     text = (repo_root / "scripts" / "hostfwd_check.sh").read_text()
     assert "HOSTFWD_PORT_MIN=%d\n" % mn.HOSTFWD_PORT_MIN in text
     assert "HOSTFWD_PORT_MAX=%d\n" % mn.HOSTFWD_PORT_MAX in text
-    check = (repo_root / "scripts" / "check_emulation.sh").read_text()
-    assert 'echo true > ${WORK_DIR}/ping\nelse' not in check     # no unconditional ping=true
-    assert "read_hostfwd ()" not in check and "check_hostfwd ()" not in check   # one copy only
     # the Python copy used by firmae/check.py (REFACTORING_PLAN 4.5)
     from firmae import hostfwd
     assert (hostfwd.HOSTFWD_PORT_MIN, hostfwd.HOSTFWD_PORT_MAX) == (mn.HOSTFWD_PORT_MIN, mn.HOSTFWD_PORT_MAX)

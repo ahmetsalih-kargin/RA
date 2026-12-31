@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from emulation_world import FAKE_QEMU, World
+from emulation_world import FAKE_QEMU, World, free_ports
 from firmae import check, qemu
 from scripts import makeNetwork as mn
 
@@ -222,17 +222,6 @@ def test_manual_start_from_below_the_firmae_directory(world):
 DHCP_NET = [("10.0.2.15", "eth0", None, None, "br0")]
 
 
-def free_ports(n, exclude=()):
-    found = []
-    start = mn.HOSTFWD_PORT_MIN + (os.getpid() * 7919) % 9000
-    for p in list(range(start, mn.HOSTFWD_PORT_MAX + 1)) + list(range(mn.HOSTFWD_PORT_MIN, start)):
-        if p not in exclude and mn.hostPortIsFree("tcp", p) and mn.hostPortIsFree("udp", p):
-            found.append(p)
-            if len(found) == n:
-                return found
-    pytest.skip("no free ports in the hostfwd range")
-
-
 def test_user_network_run_sh_passes_loopback_hostfwd_to_qemu(world):
     """REFACTORING_PLAN 5.1: QEMU gets the chosen loopback host ports, not
     host port = guest port."""
@@ -245,9 +234,12 @@ def test_user_network_run_sh_passes_loopback_hostfwd_to_qemu(world):
         pytest.skip("10004/10005 are taken on this host")
     assert p.returncode == 0, out
     args = next(c for c in world.calls() if c.startswith("qemu args "))
-    assert ("-netdev user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:10004-:80,"
-            "hostfwd=tcp:127.0.0.1:10005-:443,hostfwd=udp:127.0.0.1:10006-:161 ") in args
-    assert args.endswith(" " + mn.emulationQemuNetwork(world.data.read_text()))
+    assert args.endswith(
+        " -device e1000,netdev=net0 -netdev user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:10004-:80,"
+        "hostfwd=tcp:127.0.0.1:10005-:443,hostfwd=udp:127.0.0.1:10006-:161"
+        " -device e1000,netdev=net1 -netdev socket,id=net1,listen=127.0.0.1:20005"
+        " -device e1000,netdev=net2 -netdev socket,id=net2,listen=127.0.0.1:20006"
+        " -device e1000,netdev=net3 -netdev socket,id=net3,listen=127.0.0.1:20007")
 
 
 def test_user_network_run_sh_stops_before_qemu_if_a_host_port_is_taken(world):

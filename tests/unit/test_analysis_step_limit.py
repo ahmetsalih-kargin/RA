@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from firmae import pipeline
+from firmae import settings
 
 pytestmark = pytest.mark.linux
 
@@ -46,7 +46,7 @@ class Analysis:
             env["FIRMAE_TIMEOUT_ANALYSIS_STEP"] = limit
         if not namespace:
             env["BASH_ENV"] = str(self.dir / "no_kill")
-        res = subprocess.run([*namespace, "bash", "./analyses_all.sh", "5", "netgear", "192.0.2.1", "x"],
+        res = subprocess.run([*namespace, "bash", "./analyses_all.sh", "5", "netgear", "192.0.2.1"],
                              cwd=self.analyses, env=env, capture_output=True, text=True, timeout=60)
         assert res.returncode == 0, res.stderr
         log = self.dir / "scratch" / "5" / "analysis_log"
@@ -103,7 +103,7 @@ def test_the_limit_is_read_like_the_other_ones(analysis, monkeypatch, value, inv
     analysis.stub("analyses/routersploit/rsf.py", "exit 0")
     _, out = analysis.run(value)
     monkeypatch.setenv("FIRMAE_TIMEOUT_ANALYSIS_STEP", value or "")
-    expected = pipeline.stage_timeout("analysis_step", 14400) or 0
+    expected = settings.stage_timeout("analysis_step", 14400) or 0
     # the first four are the steps; rsf comes with a `timeout` of its own
     limits = (analysis.dir / "limits").read_text().split()
     assert [int(l) for l in limits[:4]] == [expected] * 4

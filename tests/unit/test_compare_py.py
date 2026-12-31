@@ -219,23 +219,15 @@ def no_block():
 @pytest.mark.parametrize("kind", ["fifo", "socket"])
 def test_special_files_are_skipped(cmp_mod, tmp_path, monkeypatch, no_block, kind):
     monkeypatch.chdir(tmp_path)
-
-    def special(folder):
-        os.makedirs(folder, exist_ok=True)
-        path = os.path.relpath(os.path.join(folder, "a_preinit"))
-        if kind == "fifo":
-            os.mkfifo(path)
-        else:
-            with socket.socket(socket.AF_UNIX) as s:
-                s.bind(path)
-        with open(os.path.join(folder, "c_preinit"), "w") as f:
-            f.write("x")
-        os.symlink("/dev/zero", os.path.join(folder, "d_preinit"))
-
-    special("scratch/7")
+    os.makedirs("scratch/7")
+    if kind == "fifo":
+        os.mkfifo("scratch/7/special")
+    else:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.bind("scratch/7/special")
+    with open("scratch/7/conf", "w") as f:
+        f.write("x")
+    os.symlink("/dev/zero", "scratch/7/link")
     cmp_mod.compareconf("b", "7.tar.gz", "scratch/7/image.raw")
-    monkeypatch.setattr(cmp_mod, "extract_tar", lambda tarfile, dest: special(dest + "/etc"))
-    cmp_mod.checkExist("b", "7.tar.gz", "scratch/7/image.raw")
-    for folder in ("work/b/7", "work/b/7/etc"):
-        assert sorted(n for n in os.listdir(folder) if n != "etc") == ["c_preinit", "d_preinit"]
-        assert os.readlink(folder + "/d_preinit") == "/dev/zero"
+    assert sorted(os.listdir("work/b/7")) == ["conf", "link"]
+    assert os.readlink("work/b/7/link") == "/dev/zero"

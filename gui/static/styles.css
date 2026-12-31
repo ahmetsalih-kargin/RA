@@ -16,7 +16,6 @@
   --green: #10b981;
   --amber: #f59e0b;
   --rose: #f43f5e;
-  --violet: #a855f7;
 
   --radius: 12px;
   --radius-sm: 8px;
@@ -190,7 +189,6 @@ html, body {
 }
 .dot-green { background: var(--green); box-shadow: 0 0 8px rgba(16, 185, 129, 0.6); }
 .dot-amber { background: var(--amber); }
-.dot-rose { background: var(--rose); }
 .dot-muted { background: var(--text-dim); }
 
 /* Main & Topbar */

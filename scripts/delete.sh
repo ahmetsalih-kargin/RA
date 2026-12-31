@@ -20,7 +20,6 @@ if ! [[ "${1-}" =~ ^(0|[1-9][0-9]{0,9})$ ]]; then
     exit 1
 fi
 IID=${1}
-WORK_DIR=`get_scratch ${IID}`
 IMAGE=`get_fs ${IID}`
 IMAGE_DIR=`get_fs_mount ${IID}`
 

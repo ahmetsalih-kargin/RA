@@ -23,7 +23,6 @@ from .security import (
     cookie_values,
     generate_csrf_token,
     generate_login_token,
-    is_valid_iid,
     is_loopback_host,
     printable,
     replace_file,

@@ -89,7 +89,7 @@ def test_process_keeps_every_name_and_commits(tmp_path, monkeypatch):
     p = tmp_path / "5.tar.gz"
     make_tar(p)
     db = DB()
-    monkeypatch.setattr(tar2db.psycopg2, "connect", lambda **kw: db)
+    monkeypatch.setattr(tar2db, "connect", lambda host: db)
     tar2db.process(5, str(p))
     assert db.committed and db.closed
     names = [r["filename"] for sql, seq in db.log if isinstance(seq, list) for r in seq]
@@ -117,7 +117,7 @@ def test_db_error_rolls_back_and_exits_nonzero(tmp_path, monkeypatch, capsys):
     p = tmp_path / "5.tar.gz"
     make_tar(p)
     db = DB(fail_on="INSERT INTO object_to_image")
-    monkeypatch.setattr(tar2db.psycopg2, "connect", lambda **kw: db)
+    monkeypatch.setattr(tar2db, "connect", lambda host: db)
     monkeypatch.setattr("sys.argv", ["tar2db.py", "-f", str(p)])
     assert tar2db.main() == 1
     assert db.rolled_back and not db.committed and db.closed
@@ -177,7 +177,7 @@ def _add(t, name, type_=tarfile.REGTYPE, linkname=""):
 
 def _stored(path, monkeypatch):
     db = StrictDB()
-    monkeypatch.setattr(tar2db.psycopg2, "connect", lambda **kw: db)
+    monkeypatch.setattr(tar2db, "connect", lambda host: db)
     monkeypatch.setattr("sys.argv", ["tar2db.py", "-f", str(path)])
     assert tar2db.main() == 0
     assert db.committed and not db.rolled_back
@@ -271,7 +271,7 @@ class TableCur(Cur):
 
 
 def _import(db, path, monkeypatch):
-    monkeypatch.setattr(tar2db.psycopg2, "connect", lambda **kw: db)
+    monkeypatch.setattr(tar2db, "connect", lambda host: db)
     monkeypatch.setattr("sys.argv", ["tar2db.py", "-f", str(path)])
     return tar2db.main()
 

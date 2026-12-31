@@ -139,11 +139,6 @@ int nvram_slave_init() __attribute__ ((alias ("false")));
 // values are integers and others are string, but we treat all as integers.
 int apmib_init() __attribute__ ((alias ("true")));
 int apmib_reinit() __attribute__ ((alias ("true")));
-// int apmib_hwconf() __attribute__ ((alias ("true")));
-// int apmib_dsconf() __attribute__ ((alias ("true")));
-// int apmib_load_hwconf() __attribute__ ((alias ("true")));
-// int apmib_load_dsconf() __attribute__ ((alias ("true")));
-// int apmib_load_csconf() __attribute__ ((alias ("true")));
 int apmib_update(const int key) __attribute__((alias ("true")));
 
 int apmib_get(const int key, void *buf) {

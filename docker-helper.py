@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 
 import sys
-import threading
 import subprocess as sp
 import time
 import os
@@ -13,20 +12,25 @@ import re
 import secrets
 import stat
 import scripts.util as util
-from firmae import FIND_PIPELINE, MANAGED_CONTAINER_LABEL, wind_down
+from firmae import FIND_PIPELINE, MANAGED_CONTAINER_LABEL, settings, wind_down
 from firmae.dbhost import is_db_host
 from firmae.errors import ExitCode
 from scripts.procgroup import raise_on_sigterm
 import multiprocessing as mp
 import logging, coloredlogs
-coloredlogs.install(level=logging.DEBUG)
 coloredlogs.install(level=logging.INFO)
-#rootLogger = logging.getLogger()
-#rootLogger.setLevel(logging.DEBUG)
 
 
 class DockerSetupError(Exception):
     """The container cannot be started as configured; the message says why."""
+
+
+def read_setting(read, environ=None):
+    """read() of firmae/settings.py; a value that it refuses is a DockerSetupError here."""
+    try:
+        return read(environ)
+    except ValueError as e:
+        raise DockerSetupError(str(e)) from None
 
 
 def daemon_has_apparmor():
@@ -131,17 +135,13 @@ CONTAINER_ROOT = "/work/FirmAE"       # where the repo is mounted in the contain
 
 def hwmock_env_args(firmae_root, environ=None):
     """`docker run` -e arguments for libhwmock (opt-in), checked on the host.
-    FIRMAE_HWMOCK: unset, "" or "0" -> nothing is passed; "1" -> passed by name
-    (same rule as firmae/image.py), anything else is an error. With "1",
+    FIRMAE_HWMOCK off: nothing is passed; "1": passed by name. Then
     binaries/libhwmock.so.<arch> must exist in the mounted repo, and
     FIRMAE_HWMOCK_CONF must be a file inside that repo (nothing else is
     mounted): the container gets its path under /work/FirmAE."""
     environ = os.environ if environ is None else environ
-    value = environ.get("FIRMAE_HWMOCK")
-    if value is None or value in ("", "0"):
+    if not read_setting(settings.hwmock_enabled, environ):
         return []
-    if value != "1":
-        raise DockerSetupError("FIRMAE_HWMOCK must be 0 or 1, not %r" % value[:40])
     binaries = os.path.join(firmae_root, "binaries")
     try:
         built = any(n.startswith("libhwmock.so.") for n in os.listdir(binaries))
@@ -170,29 +170,12 @@ def hwmock_env_args(firmae_root, environ=None):
     return args
 
 
-MAX_PARALLEL_LIMIT = 1024
 QEMU_HOST_ONLY = ("FIRMAE_QEMU_MEM_MAX", "FIRMAE_QEMU_CPU_QUOTA", "FIRMAE_QEMU_TASKS_MAX")
 _MEMORY_RE = re.compile(r"[1-9][0-9]{0,9}[kmgKMG]?")
 _CPUS_RE = re.compile(r"[0-9]{1,3}(\.[0-9]{1,2})?")
 _PIDS_RE = re.compile(r"[1-9][0-9]{0,5}")
 _MEMORY_UNITS = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
 DOCKER_MIN_MEMORY = 6 << 20      # `docker run --memory` refuses less than 6m
-
-
-def max_parallel(environ=None):
-    """FIRMAE_MAX_PARALLEL: None (no cap) when unset, "" or "0"; otherwise ASCII
-    digits 1..1024, anything else is an error. Mirrors
-    firmae/slots.py:max_parallel (this script stays standalone, so it is
-    duplicated here; keep the two in step)."""
-    environ = os.environ if environ is None else environ
-    value = environ.get("FIRMAE_MAX_PARALLEL")
-    if value is None or value in ("", "0"):
-        return None
-    if not re.fullmatch(r"[0-9]{1,4}", value) or not 1 <= int(value) <= MAX_PARALLEL_LIMIT:
-        raise DockerSetupError("FIRMAE_MAX_PARALLEL must be a whole number from 1 to %d "
-                               "(or unset/0 for no limit), not %r"
-                               % (MAX_PARALLEL_LIMIT, value[:40]))
-    return int(value)
 
 
 def docker_limit_args(environ=None):
@@ -258,26 +241,19 @@ def refuse_host_only_limits(environ=None):
 EMULATION_LIMITS = ("TAR2DB", "IMAGE", "NETWORK", "HWPROFILE")
 ANALYSIS_LIMITS = ("ANALYSIS_STEP",) * 5
 ANALYSIS_STEP_LIMIT = 14400
-MAX_STAGE_TIMEOUT = 7 * 24 * 3600
 
 
 def wait_limit(default, names, environ=None, unset=0):
     """How long we wait for a result: `default` seconds plus the limits the user set
     with FIRMAE_TIMEOUT_* (else we would give up before the stage does), None
-    (no limit) when one of them is 0. Read like stage_timeout() in
-    firmae/pipeline.py: anything but a whole number is "not set", for which
-    `unset` seconds are added."""
-    environ = os.environ if environ is None else environ
+    (no limit) when one of them is 0. `unset` seconds are added for one that is
+    not set."""
     total = default
     for name in names:
-        value = environ.get("FIRMAE_TIMEOUT_" + name, "").strip()
-        digits = value.lstrip("0")
-        if not (value.isascii() and value.isdigit()) or len(digits) > 12:
-            total += unset
-            continue
-        if not digits:
+        limit = settings.stage_timeout(name, unset, environ)
+        if limit is None:
             return None
-        total += min(int(digits), MAX_STAGE_TIMEOUT)
+        total += limit
     return total
 
 
@@ -386,7 +362,6 @@ class docker_helper:
         self.scratch = os.path.join(firmae_root, "scratch")
         self.started = set()           # names of the containers this process created
         self.count = 0
-        self.last_core = None
         self.__sync_status()
         self.remove_image = remove_image
         self.daemon_apparmor = daemon_has_apparmor()
@@ -453,9 +428,6 @@ class docker_helper:
         return sp.check_output(["docker", "stop", container_name], start_new_session=True,
                                timeout=self.STOP_TIMEOUT)
 
-    def run_core(self, idx, mode, brand, firmware_path, docker_name):
-        return self._run_core(idx, mode, brand, firmware_path, docker_name)[0]
-
     # The host setup still needs mount and TAP privileges. Never share
     # the host /dev tree or grant access to a whole block-device major.
     # SYS_PTRACE: the web check of a DHCP image accepts an answer only if `ss -p`
@@ -512,7 +484,7 @@ class docker_helper:
     # is an earlier run's, or belongs to one that is still running (BUSY).
     NOT_RUN = (ExitCode.USAGE, ExitCode.PRIVILEGE, ExitCode.DATABASE, ExitCode.BUSY)
 
-    def _run_core(self, idx, mode, brand, firmware_path, docker_name):
+    def _run_core(self, mode, brand, firmware_path, docker_name):
         """Returns (docker_name, exit code): the code run.sh ended with in the
         container (firmae/errors.py), also when the firmware does not emulate;
         INTERNAL when that cannot be determined, TIMEOUT when we gave up waiting.
@@ -594,7 +566,7 @@ class docker_helper:
             return docker_name, self.report(docker_name, log, *self.pipeline_status(docker_name, tarball))
 
         # check
-        emulation_result = self.check_result(firmware, docker_name, brand, iid, True, since=t0)
+        emulation_result = self.check_result(docker_name, iid, True, since=t0)
         time_elapsed = time.time() - t0
         if emulation_result is None:
             ended = self.pipeline_status(docker_name, "scratch/%s/result" % iid)
@@ -613,7 +585,7 @@ class docker_helper:
             # analyses
             if mode == "-a":
                 t1 = time.time()
-                analyses_result = self.check_result(firmware, docker_name, brand, iid, False, since=t0)
+                analyses_result = self.check_result(docker_name, iid, False, since=t0)
                 time_elapsed = time.time() - t1
                 ended = self.pipeline_status(docker_name, None if analyses_result is not None else
                                              "scratch/%s/analysis_log/result" % iid)
@@ -773,7 +745,7 @@ class docker_helper:
         steps = [line.split() for line in data.decode(errors="replace").splitlines()]
         return util.printable(", ".join("%s (%s)" % tuple(s) for s in steps if len(s) == 2 and s[1] != "0"))
 
-    def check_result(self, firmware, docker_name, brand, iid, is_emulation=True, since=None):
+    def check_result(self, docker_name, iid, is_emulation=True, since=None):
         """Wait for the result file: True or False, or "partial" for an analysis
         of which only some steps succeeded; None when there is none, because the
         pipeline (e.g. makeImage.sh) failed or the time is up. With `since` (epoch
@@ -875,7 +847,7 @@ def runner(args):
     old = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
         try:
-            code = dh._run_core(idx, mode, brand, firmware_path, docker_name)[1]
+            code = dh._run_core(mode, brand, firmware_path, docker_name)[1]
         except DockerSetupError as e:
             logging.error("[-] %s: not started: %s", docker_name, e)
         except (sp.SubprocessError, OSError) as e:
@@ -940,7 +912,7 @@ def main():
     if sys.argv[1] in ['-ec', '-ea', '-er', '-ed']:
         try:
             hwmock_env_args(firmae_root)      # a bad setting stops here, before any container
-            max_parallel()
+            read_setting(settings.max_parallel)
             docker_limit_args()
             check_db_host()
             refuse_host_only_limits()
@@ -997,7 +969,7 @@ def main():
             num_cores = mp.cpu_count()
             if len(firmwares) < num_cores:
                 num_cores = len(firmwares)
-            cap = max_parallel()            # FIRMAE_MAX_PARALLEL (validated above)
+            cap = read_setting(settings.max_parallel)     # validated above
             if cap is not None and cap < num_cores:
                 num_cores = cap
 

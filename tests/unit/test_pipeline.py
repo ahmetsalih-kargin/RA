@@ -8,13 +8,14 @@ import io
 import os
 import shutil
 import signal
-import stat
+import subprocess
+import tarfile
 import time
 from unittest.mock import Mock
 
 import pytest
 
-from firmae import config, __main__ as cli
+from firmae import config, image, __main__ as cli
 from firmae.errors import ExitCode
 from firmae.log import Reporter
 from firmae.pipeline import Pipeline
@@ -128,6 +129,80 @@ def test_success(project):
     calls = (project / "extractor_calls").read_text().splitlines()
     assert [c.split()[5] for c in calls] == ["-nk", "-nf"]
     assert calls[0].startswith("-b dlink -sql 127.0.0.1 -np")
+
+
+# What each real script says once it has accepted its arguments: the first thing that
+# is missing here (the database, a valid FIRMAE_HWMOCK, firmae.config). Nothing runs.
+NO_DATABASE = "CONNECT 127.0.0.1"
+AFTER_THE_ARGUMENTS = {
+    "check_connection": NO_DATABASE,
+    "get_brand": "util.py: get_brand failed: " + NO_DATABASE,
+    "get_iid": "util.py: get_iid failed: " + NO_DATABASE,
+    "extractor.py": "[-] Cannot connect to the PostgreSQL server (127.0.0.1): " + NO_DATABASE,
+    "getArch.py": "Exception: " + NO_DATABASE,
+    "inferKernel.py": "",
+    "tar2db.py": "tar2db: failed: Exception: " + NO_DATABASE,
+    "makeNetwork.py": "HwmockError: FIRMAE_HWMOCK must be 0 or 1, not 'x'",
+    "run_mode.sh": "Error: Could not find 'firmae.config'!",
+}
+
+
+def test_the_real_scripts_accept_the_arguments_of_the_pipeline(project, repo_root, tmp_path, monkeypatch):
+    """The stubs above take any arguments. Here the commands that they got are given to
+    the real scripts: a wrong option or number of arguments fails every real run."""
+    commands = []
+
+    class Recorder(subprocess.Popen):
+        def __init__(self, args, *rest, **kw):
+            commands.append(args)
+            super().__init__(args, *rest, **kw)
+    (project / "scripts/run_mode.sh").write_text("")
+    (project / "images").mkdir()
+    (project / "images" / (IID + ".kernel")).write_text("Linux version 2.6\n")
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "Popen", Recorder)
+        assert run(project, option="run", brand="auto")[0] == ExitCode.OK
+        m.setenv("FIRMAE_DOCKER", "true")           # one more question to the database, before anything else
+        m.setenv("FIRMAE_DOCKER_DB_HOST", "127.0.0.1")
+        m.setenv("STUB_DB_RC", "1")
+        assert run(project)[0] == ExitCode.DATABASE
+
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    (modules / "psycopg2.py").write_text(
+        "Error = Exception\ndef connect(**kw):\n    raise Exception('CONNECT ' + str(kw['host']))\n")
+    for name in ("magic", "binwalk"):               # extractor.py imports them
+        (modules / (name + ".py")).write_text("")
+    elf = b"\x7fELF\x01\x01\x01" + bytes(9) + b"\x02\x00\x08\x00\x01" + bytes(31)
+    with tarfile.open(project / "images" / (IID + ".tar.gz"), "w:gz") as tar:
+        member = tarfile.TarInfo("./bin/busybox")
+        member.size = len(elf)
+        tar.addfile(member, io.BytesIO(elf))
+    env = dict(os.environ, PYTHONPATH=str(modules), PYTHONDONTWRITEBYTECODE="1", FIRMAE_HWMOCK="x")
+    answers, built = {}, []
+    for argv in commands:
+        at = [i for i, arg in enumerate(argv) if arg.startswith(("./scripts/", "scripts/", "./sources/"))]
+        if not at:                                  # the shell functions of firmae.config
+            continue
+        name, args = os.path.basename(argv[at[0]]), argv[at[0] + 1:]
+        if name == "makeImage.sh":                  # passes "$@" to firmae/image.py, which wants root first
+            with monkeypatch.context() as m:
+                m.setattr(image.os, "geteuid", lambda: 0)
+                m.setattr(image, "raise_on_sigterm", lambda: None)
+                m.setattr(image, "build", lambda cfg, iid, arch, root: built.append((iid, arch)))
+                assert image.main(args, root=str(project)) == 0
+            continue
+        real = argv[:at[0]] + [str(repo_root / argv[at[0]])] + args
+        res = subprocess.run(real, cwd=tmp_path if name == "run_mode.sh" else project, env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        said = (res.stderr or res.stdout).rstrip().split("\n")[-1]
+        answers.setdefault(args[0] if name == "util.py" else name, set()).add(said)
+    if os.geteuid() == 0:                           # refuses root after its arguments
+        [said] = answers.pop("extractor.py")
+        assert "The FirmAE pipeline uses the firmae-extract account by default." in said
+        answers["extractor.py"] = {AFTER_THE_ARGUMENTS["extractor.py"]}
+    assert answers == {name: {said} for name, said in AFTER_THE_ARGUMENTS.items()}
+    assert built == [(IID, "mipsel")]
 
 
 def test_log_file_has_timestamp_level_iid_and_stage(project):

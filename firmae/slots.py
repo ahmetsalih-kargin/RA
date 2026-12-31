@@ -46,18 +46,12 @@ stdlib only.
 
 import fcntl
 import os
-import re
 import stat
 import time
 
 SLOT_DIR = ".slots"                 # in SCRATCH_DIR
-MAX_PARALLEL_LIMIT = 1024           # keep in step with docker-helper.py
-MAX_SLOT_TIMEOUT = 7 * 24 * 3600    # = pipeline.MAX_STAGE_TIMEOUT (no import cycle)
 POLL = 1.0                          # seconds between two rounds over the slot files
 NOTIFY_EVERY = 60                   # seconds between two "still waiting" notifications
-
-_PARALLEL_RE = re.compile(r"[0-9]{1,4}")
-_TIMEOUT_RE = re.compile(r"[0-9]{1,12}")
 
 
 class SlotError(Exception):
@@ -71,36 +65,6 @@ class SlotBusy(Exception):
         super().__init__("no free slot (FIRMAE_MAX_PARALLEL=%d) after %ds" % (n, waited))
         self.n = n
         self.waited = waited
-
-
-def max_parallel(environ=None):
-    """FIRMAE_MAX_PARALLEL: None (no limit) when unset, "" or "0"; otherwise
-    ASCII digits 1..1024. Anything else ("+3", " 3", "3.0", "-1", "²", "00",
-    "1025", ...) raises ValueError: a limit that was asked for is never
-    silently dropped. Same rule as docker-helper.py's max_parallel."""
-    environ = os.environ if environ is None else environ
-    value = environ.get("FIRMAE_MAX_PARALLEL")
-    if value is None or value in ("", "0"):
-        return None
-    if not _PARALLEL_RE.fullmatch(value) or not 1 <= int(value) <= MAX_PARALLEL_LIMIT:
-        raise ValueError("FIRMAE_MAX_PARALLEL must be a whole number from 1 to %d "
-                         "(or unset/0 for no limit), not %r" % (MAX_PARALLEL_LIMIT, value[:40]))
-    return int(value)
-
-
-def slot_timeout(environ=None):
-    """FIRMAE_SLOT_TIMEOUT: how long (seconds) a run waits for a free slot.
-    None (wait as long as it takes) when unset, "" or "0"; otherwise ASCII
-    digits, at most 12 of them (more raises ValueError, like any other
-    character); values above a week are cut to a week."""
-    environ = os.environ if environ is None else environ
-    value = environ.get("FIRMAE_SLOT_TIMEOUT")
-    if value is None or value == "":
-        return None
-    if not _TIMEOUT_RE.fullmatch(value):
-        raise ValueError("FIRMAE_SLOT_TIMEOUT must be a whole number of seconds "
-                         "(or unset/0 to wait without limit), not %r" % value[:40])
-    return min(int(value), MAX_SLOT_TIMEOUT) or None
 
 
 def slot_names(n):

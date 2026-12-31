@@ -28,9 +28,9 @@ import uuid
 from datetime import datetime, timezone
 
 from firmae.dbhost import is_db_host
+from firmae.settings import MAX_STAGE_TIMEOUT
 from .security import (
     DOCKER_MODES,
-    MAX_STAGE_TIMEOUT,
     VALID_MODES,
     VALID_RUNNERS,
     is_valid_brand,
@@ -232,6 +232,7 @@ def _parse_optional_timeout(val):
     if not s.isdigit():
         raise ValueError(f"Invalid timeout value: {val}")
     n = int(s)
+    # refused here, although a stage would cut it to the limit: whoever filled in the form is still there
     if n < 0 or n > MAX_STAGE_TIMEOUT:
         raise ValueError(f"Timeout out of range (0..{MAX_STAGE_TIMEOUT})")
     return str(n)
@@ -426,38 +427,8 @@ class JobManager:
         with self._lock:
             return sum(1 for j in self._jobs.values() if j.status == "running")
 
-    def build_emulation_command(self, payload):
-        """Validate payload and build (cmd_list, env_overrides, metadata) safely."""
-        if not isinstance(payload, dict):
-            raise ValueError("Invalid request body")
-
-        runner = str(payload.get("runner", "local")).strip().lower()
-        if runner not in VALID_RUNNERS:
-            raise ValueError(f"Unsupported runner: {runner}")
-
-        mode = str(payload.get("mode", "check")).strip().lower()
-        if mode not in VALID_MODES:
-            raise ValueError(f"Unsupported mode: {mode}")
-        if runner == "docker" and mode not in DOCKER_MODES:
-            raise ValueError("Boot debug (-b) is only available in local/WSL mode")
-
-        brand = str(payload.get("brand", "auto")).strip() or "auto"
-        if not is_valid_brand(brand):
-            raise ValueError("Invalid brand name (allowed: letters, digits, '.', '_', '-')")
-
-        fw_rel = str(payload.get("firmware", "")).strip()
-        fw_root = os.path.join(self.root, "firmwares")
-        fw_abs = resolve_within(fw_root, fw_rel, allow_symlink=False)
-        if not fw_abs or not os.path.isfile(fw_abs):
-            raise ValueError("Selected firmware file does not exist inside firmwares/")
-
-        # On Windows run.sh always runs inside WSL2, docker-helper.py if WSL is present
-        # (works with Docker Desktop WSL integration)
-        on_windows = os.name == "nt"
-        use_wsl = on_windows and (runner == "local" or bool(
-            shutil.which("wsl") and payload.get("use_wsl", True)))
-
-        # Environment overrides (strictly allowlisted)
+    def _environment(self, payload, runner, use_wsl):
+        """The FIRMAE_* settings of the form (strictly allowlisted)."""
         env_overrides = {}
         hwprofile = payload.get("hwprofile")
         if hwprofile is False or str(hwprofile) == "0":
@@ -500,59 +471,71 @@ class JobManager:
             if not s_port.isdigit() or not (1 <= int(s_port) <= 65535):
                 raise ValueError("Invalid FIRMAE_DB_PORT")
             env_overrides["FIRMAE_DB_PORT"] = s_port
+        return env_overrides
+
+    def build_emulation_command(self, payload):
+        """Validate payload and build (cmd_list, env_overrides, metadata) safely."""
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid request body")
+
+        runner = str(payload.get("runner", "local")).strip().lower()
+        if runner not in VALID_RUNNERS:
+            raise ValueError(f"Unsupported runner: {runner}")
+
+        mode = str(payload.get("mode", "check")).strip().lower()
+        if mode not in VALID_MODES:
+            raise ValueError(f"Unsupported mode: {mode}")
+        if runner == "docker" and mode not in DOCKER_MODES:
+            raise ValueError("Boot debug (-b) is only available in local/WSL mode")
+
+        brand = str(payload.get("brand", "auto")).strip() or "auto"
+        if not is_valid_brand(brand):
+            raise ValueError("Invalid brand name (allowed: letters, digits, '.', '_', '-')")
+
+        fw_rel = str(payload.get("firmware", "")).strip()
+        fw_root = os.path.join(self.root, "firmwares")
+        fw_abs = resolve_within(fw_root, fw_rel, allow_symlink=False)
+        if not fw_abs or not os.path.isfile(fw_abs):
+            raise ValueError("Selected firmware file does not exist inside firmwares/")
+
+        # On Windows run.sh always runs inside WSL2, docker-helper.py if WSL is present
+        # (works with Docker Desktop WSL integration)
+        on_windows = os.name == "nt"
+        use_wsl = on_windows and (runner == "local" or bool(
+            shutil.which("wsl") and payload.get("use_wsl", True)))
+
+        env_overrides = self._environment(payload, runner, use_wsl)
 
         distro = str(payload.get("wsl_distro", "")).strip()
         if use_wsl and distro and (distro.startswith("-") or not is_valid_brand(distro)):
             raise ValueError("Invalid WSL distribution name")
 
-        # Build argument list without shell interpolation
-        if runner == "docker":
-            flag = DOCKER_MODE_FLAGS[mode]
-            if use_wsl:
-                wsl_root = windows_to_wsl_path(self.root)
-                wsl_fw = windows_to_wsl_path(fw_abs)
-                prefix = ["wsl"]
-                if distro:
-                    prefix += ["-d", distro]
-                prefix += ["--cd", wsl_root, "--exec", "env"]
-                for k, v in env_overrides.items():
-                    prefix.append(f"{k}={v}")
-                if flag in ("-ec", "-ea"):
-                    cmd = prefix + ["python3", "docker-helper.py", flag, brand, wsl_fw]
-                else:
-                    cmd = prefix + ["python3", "docker-helper.py", flag, wsl_fw]
-            else:
-                py = sys.executable or "python3"
-                if flag in ("-ec", "-ea"):
-                    cmd = [py, "docker-helper.py", flag, brand, fw_abs]
-                else:
-                    cmd = [py, "docker-helper.py", flag, fw_abs]
+        # Build argument list without shell interpolation: [prefix] program firmware
+        assignments = [f"{k}={v}" for k, v in env_overrides.items()]
+        python = sys.executable or "python3"
+        if use_wsl:
+            if not shutil.which("wsl"):
+                raise ValueError(
+                    "Local mode on Windows requires WSL2 (wsl.exe not found). Use Docker mode or launch from WSL2."
+                )
+            prefix = ["wsl"]
+            if distro:
+                prefix += ["-d", distro]
+            if runner == "local":
+                prefix += ["-u", "root"]
+            prefix += ["--cd", windows_to_wsl_path(self.root), "--exec", "env"] + assignments
+            python, fw_abs = "python3", windows_to_wsl_path(fw_abs)
+        elif runner == "local" and os.geteuid() != 0:
+            prefix = ["sudo", "-n"] + assignments       # sudo drops the environment
         else:
-            flag = MODE_FLAGS[mode]
-            if on_windows:
-                if not shutil.which("wsl"):
-                    raise ValueError(
-                        "Local mode on Windows requires WSL2 (wsl.exe not found). Use Docker mode or launch from WSL2."
-                    )
-                wsl_root = windows_to_wsl_path(self.root)
-                wsl_fw = windows_to_wsl_path(fw_abs)
-                cmd = ["wsl"]
-                if distro:
-                    cmd += ["-d", distro]
-                cmd += ["-u", "root", "--cd", wsl_root, "--exec", "env"]
-                for k, v in env_overrides.items():
-                    cmd.append(f"{k}={v}")
-                cmd += ["./run.sh", flag, brand, wsl_fw]
-            else:
-                is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-                if is_root:
-                    cmd = ["./run.sh", flag, brand, fw_abs]
-                else:
-                    # Preserve allowed FIRMAE_* environment variables safely across sudo -n
-                    sudo_cmd = ["sudo", "-n"]
-                    for k, v in env_overrides.items():
-                        sudo_cmd.append(f"{k}={v}")
-                    cmd = sudo_cmd + ["./run.sh", flag, brand, fw_abs]
+            prefix = []                                 # _spawn_job() sets the environment
+        if runner == "local":
+            program = ["./run.sh", MODE_FLAGS[mode], brand]
+        else:
+            program = [python, "docker-helper.py", DOCKER_MODE_FLAGS[mode]]
+            if mode in ("check", "analyze"):            # docker-helper.py takes no brand for the others
+                program.append(brand)
+        cmd = prefix + program + [fw_abs]
 
         label = f"{mode.upper()} ({runner}) — {brand} / {os.path.basename(fw_rel)}"
         return cmd, env_overrides, {

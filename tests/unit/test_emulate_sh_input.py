@@ -213,7 +213,7 @@ def test_process_writes_wrapper_data_and_mapping(proc, net):
     network = GOOD_NET if net == "tap" else DHCP_NET
     ports = [("udp", "0.0.0.0", 161)]
     monkeypatch.setattr(mn, "inferNetwork", lambda *a: (INIT, network, None, None, ports))
-    mn.process(1, "mips", "el", False, str(t / "run.sh"))
+    mn.process(1, "mips", "el", str(t / "run.sh"))
     assert (t / "run.sh").read_text() == mn.runShWrapper(1)
     assert stat.S_IMODE(os.stat(str(t / "run.sh")).st_mode) == 0o755
     data = (t / mn.EMULATION_FILE).read_text()
@@ -251,7 +251,7 @@ def test_process_drops_unusable_and_colliding_networks_and_still_writes(proc, ca
     nets = [("127.0.0.2", "eth2", None, None, "br2"), ("192.168.0.1", "eth0", None, None, "br0"),
             ("192.168.0.2", "eth1", None, None, "br1")]
     monkeypatch.setattr(mn, "inferNetwork", lambda *a: (INIT, nets, None, None, []))
-    mn.process(1, "mips", "el", False, str(t / "run.sh"))
+    mn.process(1, "mips", "el", str(t / "run.sh"))
     data = (t / mn.EMULATION_FILE).read_text()
     assert data == good_tap()
     assert [l for l in data.splitlines() if l.startswith("NET=")] == ["NET=192.168.0.2 192.168.0.1 -"]
@@ -271,5 +271,5 @@ def test_process_does_not_write_through_a_symlink(proc, tmp_path, name):
     victim.write_text("keep\n")
     os.symlink(str(victim), str(t / name))
     with pytest.raises(OSError):
-        mn.process(1, "mips", "el", False, str(t / "run.sh"))
+        mn.process(1, "mips", "el", str(t / "run.sh"))
     assert victim.read_text() == "keep\n"

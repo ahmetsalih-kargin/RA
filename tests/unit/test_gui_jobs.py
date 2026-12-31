@@ -10,14 +10,13 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.parse
-import urllib.request
 
 import pytest
 
 from gui import config_io, docker_mgr, inspector, runner, server
 from gui.runner import Job, JobManager, launch_command
-from test_gui import _http_json, fake_workspace, gui_server, on_windows, session_cookie  # noqa: F401  (fixtures)
+from test_gui import (_http_json, fake_workspace, gui_server, on_windows, session_cookie,  # noqa: F401  (fixtures)
+                      without_login)
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
 SECRET = "p w'$(x)\u00fc"
@@ -677,6 +676,41 @@ def test_containers_clean_up_before_they_are_stopped(fake_docker, action, last):
     fake_docker.state = "exited"
     assert docker_mgr.container_action(CONTAINER, action)[0]
     assert fake_docker.calls[5:] == [last + [CONTAINER]]
+
+
+BAD_NAMES = ("customer_postgres", "-f", "a%20b", "%2e%2e%2fx")         # the first one is valid, but not ours
+
+
+@pytest.mark.parametrize("action, last", [("stop", ["stop"]), ("remove", ["rm", "-f"]), ("restart", ["restart"])])
+def test_container_actions_over_http(gui_server, fake_docker, action, last):
+    url = gui_server[0] + "/api/docker/containers/%s/" + action
+    ours = url % "docker0_fw_1a2b3c4d"
+    assert without_login(ours, "POST") == _http_json(ours, "POST", {}, {"X-FirmAE-Token": ""})[0] == 401
+    assert _http_json(ours)[0] == _http_json(ours + "x", "POST", {})[0] == 404
+    for name in BAD_NAMES:
+        status, answer = _http_json(url % name, "POST", {})
+        assert status == 400 and "container" in answer["error"].lower(), name
+    assert fake_docker.calls == []
+    assert _http_json(ours, "POST", {}) == (200, {"ok": True, "message": "ok"})
+    assert fake_docker.calls[-1] == last + [CONTAINER]
+    fake_docker.stop_result = (1, "", "permission denied")
+    assert _http_json(ours, "POST", {}) == (400, {"error": "permission denied"})
+
+
+def test_container_logs_over_http(gui_server, fake_docker):
+    url = gui_server[0] + "/api/docker/containers/%s/logs"
+    ours = url % "docker0_fw_1a2b3c4d"
+    assert without_login(ours) == _http_json(ours, headers={"X-FirmAE-Token": ""})[0] == 401
+    assert _http_json(ours, "POST", {})[0] == 404
+    for name in BAD_NAMES:
+        status, answer = _http_json(url % name)
+        assert status == 400 and "container" in answer["error"].lower(), name
+    assert fake_docker.calls == []
+    for query, tail in (("", "200"), ("?tail=50", "50"), ("?tail=x", "200"), ("?tail=99999", "2000")):
+        assert _http_json(ours + query) == (200, {"container": "docker0_fw_1a2b3c4d", "logs": "ok"})
+        assert fake_docker.calls[-1] == ["logs", "--tail", tail, CONTAINER]
+    fake_docker.stop_result = (1, "", "permission denied")
+    assert _http_json(ours) == (400, {"error": "permission denied"})
 
 
 def test_second_click_does_not_stop_a_container_twice(fake_docker, monkeypatch):

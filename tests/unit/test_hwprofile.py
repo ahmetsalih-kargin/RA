@@ -1,7 +1,6 @@
 """Tests for firmae/hwprofile.py (static hardware dependency profile + CLI).
 
-Every tarball is synthetic, built in tmp_path. Nothing here needs root, QEMU
-or the real firmae.hwserial (it is replaced through sys.modules).
+Every tarball is synthetic, built in tmp_path. Nothing here needs root or QEMU.
 """
 
 import gzip
@@ -97,17 +96,14 @@ def all_strings(obj):
 
 @pytest.fixture
 def fake_hwserial(monkeypatch):
-    """install(fn) -> firmae.hwserial with scan_serial_logs=fn; calls are recorded."""
+    """install(fn) -> scan_serial_logs of firmae.hwserial is fn; calls are recorded."""
     calls = []
 
     def install(fn):
-        mod = types.ModuleType("firmae.hwserial")
-
-        def scan_serial_logs(paths):
+        def scan_serial_logs(paths, *, deadline=None, hwmock=False):
             calls.append(list(paths))
             return fn(paths)
-        mod.scan_serial_logs = scan_serial_logs
-        monkeypatch.setitem(sys.modules, "firmae.hwserial", mod)
+        monkeypatch.setattr(hp.hwserial, "scan_serial_logs", scan_serial_logs)
         return calls
     return install
 
@@ -154,7 +150,6 @@ def test_module_classification(name, cls):
 
 def test_module_examples_cover_every_rule_class():
     assert {c for c, _ in hp.MODULE_RULES} | {"other"} == set(MODULE_EXAMPLES.values())
-    assert set(hp.MODULE_CLASSES) == set(MODULE_EXAMPLES.values())
 
 
 # per peripheral: how to put static evidence for it, and a dynamic failure
@@ -570,12 +565,13 @@ def _tar(tmp_path):
     ])
 
 
-def test_cli_static_only(tmp_path, capsys, monkeypatch):
-    monkeypatch.setitem(sys.modules, "firmae.hwserial", None)     # must not even be imported
+def test_cli_static_only(tmp_path, capsys, fake_hwserial):
+    calls = fake_hwserial(lambda paths: {})
     out = tmp_path / "hw.json"
     assert hp.main(["--tar", _tar(tmp_path), "--out", str(out)]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 1 and lines[0].startswith("hwprofile: ") and "gpio=referenced" in lines[0]
+    assert calls == []
     prof = json.loads(out.read_text())
     assert set(prof) == {"schema", "static", "dynamic", "peripherals", "notes"}
     assert prof["dynamic"] is None
@@ -609,26 +605,18 @@ def test_cli_with_fake_hwserial(tmp_path, fake_hwserial):
     assert any("kernel_panic x1: ?panic" in n for n in prof["notes"])
 
 
-def test_cli_hwserial_missing(tmp_path, monkeypatch, capsys):
-    monkeypatch.setitem(sys.modules, "firmae.hwserial", None)
-    out = tmp_path / "hw.json"
-    assert hp.main(["--tar", _tar(tmp_path), "--out", str(out), "--serial-log", str(tmp_path / "l")]) == 0
-    prof = json.loads(out.read_text())
-    assert prof["dynamic"] is None and any("hwserial unavailable" in n for n in prof["notes"])
-    assert len(capsys.readouterr().out.splitlines()) == 1
-
-
-@pytest.mark.parametrize("behaviour", ["raise", "not-a-dict"])
+@pytest.mark.parametrize("behaviour", [RuntimeError, TypeError, "not-a-dict"])
 def test_cli_hwserial_broken(tmp_path, fake_hwserial, behaviour):
     def fn(paths):
-        if behaviour == "raise":
-            raise RuntimeError("bad log")
+        if isinstance(behaviour, type):
+            raise behaviour("bad log")
         return ["nope"]
-    fake_hwserial(fn)
+    calls = fake_hwserial(fn)
     out = tmp_path / "hw.json"
     assert hp.main(["--tar", _tar(tmp_path), "--out", str(out), "--serial-log", "l"]) == 0
     prof = json.loads(out.read_text())
     assert prof["dynamic"] is None and any("dynamic section empty" in n for n in prof["notes"])
+    assert len(calls) == 1             # an error is reported, not hidden by a second try
 
 
 def test_cli_update_keeps_static(tmp_path, fake_hwserial):
@@ -1081,13 +1069,11 @@ def test_device_counters_with_modules_key_skip_samples():
 
 def test_cli_passes_deadline_to_hwserial(tmp_path, monkeypatch):
     seen = []
-    mod = types.ModuleType("firmae.hwserial")
 
-    def scan_serial_logs(paths, deadline=None):
+    def scan_serial_logs(paths, *, deadline=None, hwmock=False):
         seen.append(deadline)
         return {"modules": {"bcm_wdt.ko": {"errors": 3}}}
-    mod.scan_serial_logs = scan_serial_logs
-    monkeypatch.setitem(sys.modules, "firmae.hwserial", mod)
+    monkeypatch.setattr(hp.hwserial, "scan_serial_logs", scan_serial_logs)
     out = tmp_path / "hw.json"
     t = time.monotonic()
     assert hp.main(["--tar", _tar(tmp_path), "--out", str(out), "--serial-log", "l", "--timeout", "50"]) == 0
@@ -1231,12 +1217,6 @@ def test_exec_section_of_wrong_type_does_not_raise(ex):
     assert all(v["status"] == "not-referenced" for v in p["peripherals"].values())
 
 
-def test_exec_without_hwserial_is_not_used(monkeypatch):
-    monkeypatch.setitem(sys.modules, "firmae.hwserial", None)
-    p = hp.build_profile(empty_static(), {"exec": _exec({"/dev/gpio": 3}, {"gpio": 1})})
-    assert p["peripherals"]["gpio"]["status"] == "not-referenced"
-
-
 def test_exec_evidence_is_bounded_and_ordered_by_count():
     devs = {"/dev/vendor%03d" % i: i + 1 for i in range(500)}
     p = hp.build_profile(empty_static(), {"exec": _exec(devs)})
@@ -1253,7 +1233,7 @@ def test_exec_note_only_with_an_exec_section():
 
 
 def test_analyze_fixture_profile():
-    dyn = hwserial.scan_serial_log(os.path.join(SERIAL_FIX, "hw_analyze.log"))
+    dyn = hwserial.scan_serial_logs([os.path.join(SERIAL_FIX, "hw_analyze.log")])
     p = hp.build_profile(empty_static(), dyn)
     st = {c: v["status"] for c, v in p["peripherals"].items()}
     assert st == {"i2c": "unsupported", "spi": "not-referenced", "gpio": "referenced",

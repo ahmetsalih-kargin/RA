@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from firmae import config
+from firmae import config, settings
 from firmae.errors import ExitCode
 from firmae.log import Reporter
 from firmae.pipeline import Pipeline
@@ -384,26 +384,10 @@ def test_timeout_zero_means_no_outer_limit_but_the_cli_keeps_a_default_budget(hw
 def test_inner_budget_is_never_longer_than_the_outer_limit(hw, monkeypatch, value):
     from firmae import pipeline
     monkeypatch.setenv("FIRMAE_TIMEOUT_HWPROFILE", value)
-    outer = pipeline.stage_timeout("hwprofile", pipeline.HWPROFILE_TIMEOUT)
+    outer = settings.stage_timeout("hwprofile", pipeline.HWPROFILE_TIMEOUT)
     run(hw)
     inner = int(calls(hw)[0]["argv"][-1])
     assert inner >= 1 and (outer is None or inner <= outer)
-
-
-@pytest.mark.parametrize("stage", ["TAR2DB", "IMAGE", "NETWORK", "HWPROFILE"])
-def test_stage_timeout_survives_absurd_values(monkeypatch, stage):
-    from firmae.pipeline import stage_timeout, MAX_STAGE_TIMEOUT
-    name = "FIRMAE_TIMEOUT_" + stage
-    monkeypatch.setenv(name, "7" * 5000)
-    assert stage_timeout(stage, 123) == 123              # invalid -> the default, as for "junk"
-    monkeypatch.setenv(name, "9" * 12)
-    assert stage_timeout(stage, 123) == MAX_STAGE_TIMEOUT == 7 * 24 * 3600
-    monkeypatch.setenv(name, "0" * 5000 + "45")
-    assert stage_timeout(stage, 123) == 45
-    monkeypatch.setenv(name, "0" * 5000)
-    assert stage_timeout(stage, 123) is None             # 0: no limit
-    monkeypatch.setenv(name, "junk")
-    assert stage_timeout(stage, 123) == 123
 
 
 def test_outer_timeout_is_the_variable_itself(hw, monkeypatch):

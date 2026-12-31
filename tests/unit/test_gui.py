@@ -10,8 +10,8 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
-import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 import firmae
+from firmae.errors import ExitCode
 from gui import config_io, docker_mgr, inspector, runner, security, server, upload
 from gui.__main__ import main
 from gui.runner import Job, JobManager, describe_exit_code, windows_to_wsl_path
@@ -148,6 +149,14 @@ def _http_json(url, method="GET", body=None, headers=None):
         return e.code, parsed
 
 
+def without_login(url, method="GET"):
+    """The status for a client that has neither the cookie nor the key."""
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.build_opener().open(urllib.request.Request(url, method=method), timeout=10)
+    e.value.close()
+    return e.value.code
+
+
 # ------------------------------------------------------------------ Security tests
 
 def test_security_validation(tmp_path):
@@ -182,6 +191,82 @@ def test_security_validation(tmp_path):
     assert security.check_origin("", "127.0.0.1:5000")
     assert security.check_origin("http://127.0.0.1:5000", "127.0.0.1:5000")
     assert not security.check_origin("http://evil.example", "127.0.0.1:5000")
+
+
+@pytest.fixture
+def links(tmp_path):
+    """base/ with links to a file and a folder inside it, and to those above it."""
+    base = tmp_path / "base"
+    (base / "real").mkdir(parents=True)
+    (base / "real" / "a.bin").write_bytes(b"123")
+    (tmp_path / "secret").write_bytes(b"456")
+    try:
+        for name, target in (("in.bin", base / "real" / "a.bin"), ("out.bin", tmp_path / "secret"),
+                             ("in", base / "real"), ("out", tmp_path)):
+            (base / name).symlink_to(target, target_is_directory=target.is_dir())
+    except OSError:
+        pytest.skip("no right to create symbolic links")         # Windows
+    return base
+
+
+def test_paths_through_links_are_refused(links):
+    for path in ("in.bin", "out.bin", "in/a.bin", "out/secret", "out/base/real/a.bin"):
+        assert security.resolve_within(str(links), path) is None, path
+    assert security.resolve_within(str(links), "real/a.bin") == os.path.realpath(links / "real" / "a.bin")
+
+
+@pytest.mark.parametrize("guard", ["islink", "O_NOFOLLOW"])
+def test_reading_does_not_follow_a_link(links, monkeypatch, guard):
+    """Each guard alone: Windows has no O_NOFOLLOW, and a link can appear after islink()."""
+    if guard == "islink":
+        monkeypatch.setattr(security, "_O_NOFOLLOW", 0)
+    elif not security._O_NOFOLLOW:
+        pytest.skip("no O_NOFOLLOW")
+    else:
+        monkeypatch.setattr(security.os.path, "islink", lambda path: False)
+    for name in ("in.bin", "out.bin"):
+        assert security.read_regular_file_capped(str(links / name), 10) == ("invalid", b"", False)
+        assert security.read_tail_file_capped(str(links / name), 10) == ("invalid", b"", 0, False)
+    assert security.read_regular_file_capped(str(links / "real" / "a.bin"), 10) == ("ok", b"123", False)
+
+
+@pytest.mark.parametrize("limit, first, last, truncated", [
+    (11, b"0123456789", b"0123456789", False), (10, b"0123456789", b"0123456789", False),
+    (9, b"012345678", b"123456789", True)])
+def test_only_a_file_over_the_limit_is_truncated(tmp_path, limit, first, last, truncated):
+    path = tmp_path / "x"
+    path.write_bytes(b"0123456789")
+    assert security.read_regular_file_capped(str(path), limit) == ("ok", first, truncated)
+    assert security.read_tail_file_capped(str(path), limit) == ("ok", last, 10, truncated)
+
+
+def test_a_log_is_read_byte_for_byte(fake_workspace):
+    """Windows opens files in text mode: CRLF became LF, and byte 0x1A ended the file,
+    so a serial log was cut off there."""
+    raw = b"boot\r\nlogin: \x1a\r\nstill here\n\rend\r\n"
+    (fake_workspace / "scratch" / "1" / "qemu.final.serial.log").write_bytes(raw)
+    log = inspector.read_scratch_log(str(fake_workspace), "1", "qemu.final.serial.log")
+    assert (log["content"].encode(), log["size"], log["truncated"]) == (raw, len(raw), False)
+    path = str(fake_workspace / "scratch" / "1" / "qemu.final.serial.log")
+    assert security.read_regular_file_capped(path, len(raw)) == ("ok", raw, False)
+    assert security.read_tail_file_capped(path, 5) == ("ok", raw[-5:], len(raw), True)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_a_fifo_is_refused_at_once(tmp_path, repo_root):
+    """Opening one like a file waits for a writer: in a process of its own, which can be stopped then."""
+    os.mkfifo(tmp_path / "fifo")
+    code = ("import sys; from gui import security; path = sys.argv[1]; "
+            "print(security.read_regular_file_capped(path, 9), security.read_tail_file_capped(path, 9))")
+    res = subprocess.run([sys.executable, "-c", code, str(tmp_path / "fifo")], cwd=repo_root,
+                         capture_output=True, text=True, timeout=30)
+    assert res.stdout == "('invalid', b'', False) ('invalid', b'', 0, False)\n", res.stderr
+
+
+def test_the_form_refuses_a_time_limit_over_a_week():
+    assert runner._parse_optional_timeout("604800") == "604800"
+    with pytest.raises(ValueError, match=r"^Timeout out of range \(0\.\.604800\)\Z"):
+        runner._parse_optional_timeout("604801")
 
 
 # ------------------------------------------------------------------ Config IO tests
@@ -508,6 +593,10 @@ def test_exit_code_3_names_the_service_account(repo_root):
     assert 'data-i18n="guide.e3m">%s<' % info["tr"] in (static / "index.html").read_text(encoding="utf-8")
 
 
+def test_exit_codes_are_those_of_the_pipeline():
+    assert {code: info[0] for code, info in runner.EXIT_CODE_INFO.items()} == {c.value: c.name for c in ExitCode}
+
+
 def test_http_api_endpoints_and_csrf(gui_server, fake_workspace):
     base, _ = gui_server
 
@@ -581,6 +670,42 @@ def test_http_api_endpoints_and_csrf(gui_server, fake_workspace):
     )
     assert st == 200
     assert not (fake_workspace / "firmwares" / "netgear" / "test_router.bin").exists()
+
+
+@pytest.mark.parametrize("name", ["README.md", "dlink/ReadMe.MD"])
+def test_the_readme_cannot_be_deleted(gui_server, fake_workspace, name):
+    base, _ = gui_server
+    readme = fake_workspace / "firmwares" / name
+    readme.write_text("notes")
+    for query, body in (("?path=" + name, None), ("", {"path": name})):
+        assert _http_json(base + "/api/firmwares" + query, "DELETE", body)[0] == 400
+    assert readme.read_text() == "notes"
+
+
+def test_json_bodies_have_a_size_limit(gui_server, fake_workspace):
+    base, _ = gui_server
+    body = b'{"FIRMAE_BOOT": false}'
+    status, answer = _http_json(base + "/api/config", "PUT", body.ljust((1 << 20) + 1))
+    assert status == 400 and "too large" in answer["error"]
+    assert config_io.read_config(str(fake_workspace))["FIRMAE_BOOT"] is True
+    status, answer = _http_json(base + "/api/config", "PUT", body.ljust(1 << 20))
+    assert status == 200 and answer["config"]["FIRMAE_BOOT"] is False
+
+
+def test_logs_of_an_image_over_http(gui_server, fake_workspace):
+    base, _ = gui_server
+    folder = fake_workspace / "scratch" / "1"
+    (folder / "a (1).log").write_bytes(b"x" * 300000 + b"end")
+    url = base + "/api/scratch/1/logs/"
+    for query, size in (("", 262144), ("?tail=x", 262144), ("?tail=2000", 2000)):
+        status, log = _http_json(url + "a%20%281%29.log" + query)
+        assert status == 200 and (log["iid"], log["filename"], log["size"]) == (1, "a (1).log", 300003)
+        assert len(log["content"]) == size and log["content"].endswith("xend") and log["truncated"]
+    for path in ("1/logs/none.log", "2/logs/ip", "1/logs/..%2f..%2ffirmae.config", "1/logs/..%5cip", "1/logs/%2e%2e",
+                 "1/logs/a%00", "0/logs/ip", "1/logs/"):
+        assert _http_json(base + "/api/scratch/" + path)[0] == 404, path
+    assert _http_json(url + "ip", "POST", {})[0] == 404
+    assert _http_json(url + "ip", headers={"X-FirmAE-Token": ""})[0] == without_login(url + "ip") == 401
 
 
 def test_sse_live_job_streaming(gui_server):

@@ -389,6 +389,43 @@ def test_the_firmware_upgrade_page_is_skipped(device, monkeypatch):
     assert d.seen == ["/a.ccp", "/"]
 
 
+def probed(d, monkeypatch, hnap_map, action_map):
+    """The probes that probe_port() records for the web port of a device"""
+    monkeypatch.setattr(fuzzer, "MODE", "ci")
+    monkeypatch.setattr(fuzzer, "WEB_PORTS", [d.port])
+    probes = []
+    fuzzer.probe_port(d.port, probes, {"uri": [], "param": [], "header": []}, hnap_map, [], action_map)
+    return probes
+
+
+def test_forms_are_probed_again_with_a_login(device, monkeypatch):
+    d = device(lambda r: (200 if r.headers["Authorization"] else 401, {}, b""), "netgear")
+    params = {"host": "h", "dns": "1"}
+    forms = {"/login.ccp": [["post", {"a": "1"}]], "/b.cgi": [["get", {"nextPage": "time.htm"}]], "/a.cgi": [["post", params]]}
+    assert probed(d, monkeypatch, {}, forms) == [
+        ["action", d.port, "post", "/a.cgi", {"host": "h", "dns": "1"}, "host", True],
+        ["action", d.port, "post", "/a.cgi", {"host": "h", "dns": "1"}, "dns", True], ["cookie", d.port, "i:"]]
+    first, second = "host=d34d0&dns=1", "host=h&dns=d34d1"
+    # GET /: the login looks for its type, then the probe of the cookie
+    assert [(r.command + " " + r.path, r.body, r.status, r.headers["Cookie"]) for r in d.seen] == [
+        ("POST /a.cgi", first, 401, None), ("GET /", "", 401, None), ("POST /a.cgi", first, 200, None),
+        ("POST /a.cgi", second, 401, None), ("POST /a.cgi", second, 200, None), ("GET /", "", 401, "i:d34d2")]
+
+
+def test_hnap_actions_are_probed_again_with_a_login(device, monkeypatch):
+    d = device(Hnap().answer)
+    template = "<Set><Name></Name><IPAddress></IPAddress>"
+    probes = probed(d, monkeypatch, {"/HNAP1/Reboot": template, "/HNAP1/SetX": template}, {})
+    data = ["<Set><Name>%s</Name><IPAddress>127.0.0.1</IPAddress>", "<Set><Name>default</Name><IPAddress>%s</IPAddress>"]
+    assert probes == [["hnap_header", d.port, "/HNAP1/SetX"],
+                      ["hnap_data", d.port, "/HNAP1/SetX", data[0] % "{payload}", True],
+                      ["hnap_data", d.port, "/HNAP1/SetX", data[1] % "{payload}", True], ["cookie", d.port, "i:"]]
+    url = '"http://purenetworks.com/HNAP1/SetX%s"'
+    assert [(r.headers["SOAPAction"], r.body, r.status) for r in d.seen if r.path == "/HNAP1/" and "<Action>" not in r.body] == [
+        (url % "/d34d0", "", 401), (url % "", data[0] % "d34d1", 401), (url % "", data[0] % "d34d1", 200),
+        (url % "", data[1] % "d34d2", 401), (url % "", data[1] % "d34d2", 200)]
+
+
 # ---------------------------------------------------------------- limits of a reply
 
 @pytest.mark.parametrize("redirect", [False, True])
@@ -890,6 +927,16 @@ def test_a_crash_is_read_when_all_its_registers_are_there(report, monkeypatch):
     assert out[0] == "[+] %s" % PROBES[41] and "signal 11 ended 'httpd'" in out[1] and len(out) == 2
 
 
+def test_a_crash_that_begins_where_the_log_ended_before_the_last_probe_waits(report, monkeypatch):
+    monkeypatch.setattr(fuzzer, "MODE", "bof")
+    crash = MIPS_CRASH.format("httpd", "61616131").split("\n", 1)[1]
+    assert re.match(fuzzer.KERNEL_REGEX.pattern + "potentially", crash)
+    fuzzer.STATE.log_ends = [0, 0]
+    assert report(crash, PROBES[:2]) == []
+    fuzzer.STATE.log_ends += [fuzzer.serial_log_size()] * 2
+    assert report("", PROBES[:4])[0] == "[+] %s" % PROBES[1]
+
+
 def test_every_crash_of_a_report_is_checked_for_completeness(report, monkeypatch):
     monkeypatch.setattr(fuzzer, "MODE", "bof")
     crash = MIPS_CRASH.format("httpd", "61616161")
@@ -922,7 +969,7 @@ class Program:
         (tmp_path / "analyses").mkdir()
         self.tmp_path = tmp_path
 
-    def start(self, files, port, mode="ci", brand="netgear", limit=()):
+    def start(self, files, port, mode="ci", brand="netgear"):
         tree = os.fsencode(str(self.tmp_path / "tree"))
         for name, data in files.items():
             path = os.path.join(tree, name)
@@ -937,14 +984,14 @@ class Program:
         self.out, self.err = self.tmp_path / "out", self.tmp_path / "err"
         with self.out.open("wb") as out, self.err.open("wb") as err:
             return subprocess.Popen(
-                [*limit, sys.executable, "-c", RUN, str(FUZZER), mode, brand, "7", "127.0.0.1", str(self.scratch),
-                 str(self.log)],
+                [sys.executable, "-c", RUN, str(FUZZER), mode, brand, "7", "127.0.0.1", str(self.scratch), str(self.log)],
                 cwd=self.tmp_path / "analyses", env=dict(os.environ, PYTHONIOENCODING="utf-8:strict"),
                 stdout=out, stderr=err)
 
-    def run(self, *args, **kwargs):
+    def run(self, *args, meanwhile=lambda p: None, **kwargs):
         with self.start(*args, **kwargs) as p:
             try:
+                meanwhile(p)
                 p.wait(timeout=60)
             finally:
                 p.kill()
@@ -1001,7 +1048,7 @@ def test_a_hostile_file_of_1_mb_is_read_quickly(program, device, name, data):
 
 
 def test_the_time_limit_ends_the_step_with_its_findings(program, device):
-    """`timeout` in analyses_all.sh sends SIGTERM first."""
+    """`timeout` in analyses_all.sh sends SIGTERM first, to the program and to its process group."""
     serial = program.scratch / "qemu.final.serial.log"
 
     def answer(r):
@@ -1010,9 +1057,18 @@ def test_the_time_limit_ends_the_step_with_its_findings(program, device):
                 f.write(MARKER)
         return 200, {}, b""
 
+    def time_is_up(p):
+        """Not after some seconds: a slow machine would not have sent the fourth probe."""
+        end = time.monotonic() + 60
+        while len(d.seen) < 6 and p.poll() is None and time.monotonic() < end:
+            time.sleep(0.01)
+        p.send_signal(signal.SIGTERM)
+        p.send_signal(signal.SIGTERM)
+
+    d = device(answer)
     strings = b"\x7fELF\0" + b"".join(b"p%d=\0" % i for i in range(1000, 4000))
-    rc, out = program.run({b"www/a.cgi": strings}, device(answer).port, limit=["timeout", "-k", "20", "3"])
-    assert rc == 124
+    rc, out = program.run({b"www/a.cgi": strings}, d.port, meanwhile=time_is_up)
+    assert rc == 124 and 6 <= len(d.seen) < 3000
     findings = [l for l in out.splitlines() if l.startswith("[+] ['soap_param'")]
     assert len(findings) == 1 and findings[0].endswith("'p1003=']")
     assert "not everything was tested" in out

@@ -9,11 +9,10 @@ All commands are stubs; nothing is emulated."""
 import os
 import shutil
 import subprocess
-import time
 
 import pytest
 
-from scripts import makeNetwork as mn
+from emulation_world import free_ports
 
 pytestmark = pytest.mark.linux
 
@@ -37,17 +36,6 @@ def stub(d, name, body):
     p = d / name
     p.write_text("#!/bin/bash\n" + body + "\n")
     p.chmod(0o755)
-
-
-def free_ports(n):
-    found = []
-    start = mn.HOSTFWD_PORT_MIN + (os.getpid() * 104729) % 9000
-    for p in list(range(start, mn.HOSTFWD_PORT_MAX + 1)) + list(range(mn.HOSTFWD_PORT_MIN, start)):
-        if mn.hostPortIsFree("tcp", p) and mn.hostPortIsFree("udp", p):
-            found.append(p)
-            if len(found) == n:
-                return found
-    pytest.skip("no free ports in the hostfwd range")
 
 
 @pytest.fixture
@@ -91,7 +79,7 @@ def world(repo_root, tmp_path):
         e = dict(env, CURL_OK=curl_ok) if curl_ok else env
         # `wait`: collect the background web check's output too
         res = subprocess.run(["bash", "-c", 'bash scripts/run_mode.sh "$@"; rc=$?; wait; exit $rc', "_",
-                              mode, "9", "mipsel", "brand", ip, web, ping, "127.0.0.1"],
+                              mode, "9", "mipsel", "brand", ip, web, ping],
                              cwd=root, env=e, capture_output=True, text=True, timeout=timeout)
         calls = log.read_text().splitlines() if log.exists() else []
         return res, calls

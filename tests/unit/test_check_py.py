@@ -1,9 +1,9 @@
 """firmae/check.py, firmae/hostfwd.py, firmae/procutil.py (REFACTORING_PLAN 4.5):
 the emulation check that scripts/check_emulation.sh did in Bash.
 
-* Bash <-> Python equivalence: read_hostfwd (scripts/hostfwd_check.sh) and
-  qemu_pids / pid_running (firmae.config, hostfwd_check.sh) stay in Bash for
-  scripts/run_mode.sh; both copies are run on the same input here.
+* Bash <-> Python equivalence: qemu_pids and check_network (firmae.config),
+  read_hostfwd, hostfwd_owned_by_qemu and check_hostfwd (scripts/hostfwd_check.sh)
+  stay in Bash for scripts/run_mode.sh; both copies are run on the same input here.
 * the check itself in this process with a fake clock (run.sh, curl, ping,
   ss are real processes / stubs), and the wrapper end to end (signals, exit
   codes, sys.path hygiene).
@@ -51,6 +51,32 @@ class FakeClock:
     def sleep(self, seconds):
         self.slept.append(seconds)
         time.sleep(min(seconds, 0.01))
+
+
+class RunShEnds(FakeClock):
+    """For a run.sh that ends by itself: the fake seconds pass at once, the end of the
+    real process does not, so each sleep lasts until it has ended. It is only looked
+    at (WNOWAIT): that it has ended is for the check to find out."""
+
+    def __init__(self, monkeypatch):
+        super().__init__()
+        self.child = None
+        start = check.start_run_sh
+
+        def start_run_sh(work, dfd, ctx):
+            start(work, dfd, ctx)
+            self.child = ctx.child
+        monkeypatch.setattr(check, "start_run_sh", start_run_sh)
+
+    def ended(self):
+        try:
+            return os.waitid(os.P_PID, self.child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+        except ChildProcessError:           # the check has collected it
+            return True
+
+    def sleep(self, seconds):
+        super().sleep(seconds)
+        wait_for(self.ended, 60)
 
 
 # A process that /proc shows as this image's QEMU (argv[0] qemu-system-*,
@@ -230,18 +256,6 @@ def test_qemu_pids_matches_the_same_processes_as_the_bash_copy(repo_root, tmp_pa
     bash = set(res.stdout.split()) & ours
     py = set(procutil.qemu_pids(str(scratch), "5")) & ours
     assert py == bash == want
-
-
-def test_pid_running_agrees_with_the_bash_copy(repo_root, procs):
-    zombie = procs(["true"])
-    wait_for(lambda: open("/proc/%d/stat" % zombie.pid).read().rsplit(") ", 1)[1][0] == "Z")
-    alive = procs(["sleep", "30"])
-    cases = [str(os.getpid()), str(alive.pid), str(zombie.pid), "999999999", "abc", "", "1x"]
-    script = 'source "$1"; shift; for p in "$@"; do pid_running "$p" && echo y || echo n; done'
-    res = subprocess.run(["bash", "-c", script, "_", str(repo_root / "scripts" / "hostfwd_check.sh")] + cases,
-                         capture_output=True, text=True, timeout=60)
-    assert res.stdout.split() == ["y" if procutil.pid_running(c) else "n" for c in cases]
-    assert res.stdout.split() == ["y", "y", "n", "n", "n", "n", "n"]
 
 
 def test_constants_equal_the_bash_values(repo_root):
@@ -755,7 +769,7 @@ def test_missing_run_sh_is_reported_in_the_log(world):
     ("kill -KILL $$", "run.sh killed by signal 9"),
 ])
 @pytest.mark.parametrize("dhcp", [False, True], ids=["tap", "dhcp"])
-def test_a_refused_or_dead_emulation_ends_the_check_and_says_why(world, dhcp, body, how):
+def test_a_refused_or_dead_emulation_ends_the_check_and_says_why(world, monkeypatch, dhcp, body, how):
     """The TAP branch polled for CHECK_TIMEOUT (360 s) although run.sh had
     ended, and the user saw only "Web unreachable"."""
     tap(world, "10.0.0.1")
@@ -764,7 +778,7 @@ def test_a_refused_or_dead_emulation_ends_the_check_and_says_why(world, dhcp, bo
         (world.work / "hostfwd").write_text("tcp 80 10123\n")
     world.run_sh(body)
     (world.work / "ended_early").write_text("stale\n")
-    rc, out, err = world.run(curl_ok="http://10.0.0.1", ping_ok=True)
+    rc, out, err = world.run(clock=RunShEnds(monkeypatch), curl_ok="http://10.0.0.1", ping_ok=True)
     assert rc == 0 and "Check inferred emulation end" in out      # exit status unchanged
     assert world.calls == []                       # nothing of ours can answer
     assert world.clock.slept == [10, 10]
@@ -773,13 +787,13 @@ def test_a_refused_or_dead_emulation_ends_the_check_and_says_why(world, dhcp, bo
     assert "[!] %s\n" % line in err
 
 
-def test_the_cause_is_found_at_the_end_of_a_long_log(world):
+def test_the_cause_is_found_at_the_end_of_a_long_log(world, monkeypatch):
     """emulate.sh writes the line last, after everything QEMU printed."""
     tap(world, "10.0.0.1")
     world.run_sh("head -c %d /dev/zero | tr '\\0' 'x'\n"
                  "printf '\\nError: QEMU was killed (SIGKILL) while FIRMAE_QEMU_MEM_MAX=64M is set\\n'\n"
                  "echo Done!" % (check.MAX_LOG_BYTES + 5))
-    world.run(curl_ok="http://10.0.0.1")
+    world.run(clock=RunShEnds(monkeypatch), curl_ok="http://10.0.0.1")
     assert "limit too low?" in world.state["ended_early"]
 
 
@@ -839,11 +853,11 @@ def test_dhcp_ownership_failure_is_logged_and_ends_the_check(world, procs):
     assert world.calls == [CURL + "http://127.0.0.1:10123"]
 
 
-def test_dhcp_without_web_port_mapping_probes_nothing_and_does_not_wait(world):
+def test_dhcp_without_web_port_mapping_probes_nothing_and_does_not_wait(world, monkeypatch):
     (world.work / "isDhcp").write_text("true")
     (world.work / "hostfwd").write_text("udp 161 10126\n")
     world.run_sh("exit 0")
-    rc, out, _ = world.run()
+    rc, out, _ = world.run(clock=RunShEnds(monkeypatch))
     assert "port(s) -/- (guest 80/443)" in out
     assert world.calls == [] and set(world.state) == {"ended_early"}
     assert world.clock.slept == [10]                # no second `sleep 10`, no probe loop
@@ -862,6 +876,15 @@ def test_tap_without_addresses_does_not_wait_either(world):
 # the same probes and come to the same result.
 
 A, B = "10.0.0.1", "10.0.0.2"
+
+
+def fake_date(world):
+    """FakeClock for the Bash copy: 10 s per reading, sleep returns at once."""
+    stub(world.bindir, "sleep", "exit 0")
+    stub(world.bindir, "date", 'if [ "$1" = +%%s ]; then wc -c < "%s"; printf 0123456789 >> "%s"; else echo 0; fi'
+         % ((world.tmp / "clock",) * 2))
+    (world.tmp / "clock").write_text("")
+
 
 # (name, devices, QEMU, addresses, stub options, probes of the first round, result);
 # in the probes: h/s = curl http/https, p = ping, with the index of the address
@@ -907,11 +930,8 @@ def test_an_answer_counts_only_from_this_images_guest(world, monkeypatch, implem
         monkeypatch.setenv(k, v)
     timeout = 10 * len(ips)            # one round: the clock advances 10 s per reading
     if implementation == "bash":
-        stub(world.bindir, "sleep", "exit 0")
-        stub(world.bindir, "date", 'if [ "$1" = +%%s ]; then wc -c < "%s"; printf 0123456789 >> "%s"; else echo 0; fi'
-             % ((world.tmp / "clock",) * 2))
-        (world.tmp / "clock").write_text("")
-        res = subprocess.run(["bash", "-c", 'source ./firmae.config; CHECK_TIMEOUT=$1; shift; check_network "$@" false',
+        fake_date(world)
+        res = subprocess.run(["bash", "-c", 'source ./firmae.config; CHECK_TIMEOUT=$1; shift; check_network "$@"',
                               "_", str(timeout), IID] + ips, cwd=str(world.root), capture_output=True, text=True,
                              timeout=60)
         assert res.returncode == 0, res.stderr
@@ -931,6 +951,70 @@ def test_an_answer_counts_only_from_this_images_guest(world, monkeypatch, implem
                 "s": CURL + "--interface if!%s %shttps://%s" % (dev, HTTPS, ips[i]),
                 "p": "ping -c 1 -I %s %s" % (dev, ips[i])}[probe[0]]
     assert calls == [line(p) for p in probes] and got == result
+
+
+# ---------------------------------------------------------------- who answered on the host port
+# DHCP mode: check_hostfwd and hostfwd_owned_by_qemu exist twice as well.
+
+HTTP_URL, HTTPS_URL = "http://127.0.0.1:10123", "https://127.0.0.1:10124"
+OWN = 'LISTEN 0 1 127.0.0.1:10123 0.0.0.0:* users:(("qemu-system-mip",pid=%(own)d,fd=10))\n'
+OTHER = 'LISTEN 0 5 0.0.0.0:10123 0.0.0.0:* users:(("python3",pid=%(other)d,fd=3))\n'
+BOTH = 'LISTEN 0 5 0.0.0.0:10123 0.0.0.0:* users:(("a",pid=%(own)d,fd=3),("b",pid=%(other)d,fd=3))\n'
+NOBODY = 'LISTEN 0 5 0.0.0.0:10123 0.0.0.0:*\n'
+
+# (name, host ports, QEMU runs, URL that answers, output of `ss`, its exit status,
+# probes, web, reason on stderr); ss output None: there is no `ss`
+ANSWERS = [
+    ("http", (10123, 10124), True, HTTP_URL, OWN, 0, [HTTP_URL], True, ""),
+    ("https", (10123, 10124), True, HTTPS_URL, OWN, 0, [HTTP_URL, HTTPS_URL], True, ""),
+    ("https only", (None, 10124), True, HTTPS_URL, OWN, 0, [HTTPS_URL], True, ""),
+    ("no web port", (None, None), True, HTTP_URL, OWN, 0, [], False, ""),
+    ("no answer", (10123, 10124), True, "", OWN, 0, [HTTP_URL, HTTPS_URL] * 2, False, ""),
+    ("no QEMU", (10123, 10124), False, HTTP_URL, OWN, 0, [], False, ""),
+    ("another program", (10123, 10124), True, HTTP_URL, OTHER, 0, [HTTP_URL], False, "belongs to PID"),
+    ("two listeners", (10123, None), True, HTTP_URL, OWN + OTHER, 0, [HTTP_URL], False, "belongs to PID"),
+    ("two owners", (10123, None), True, HTTP_URL, BOTH, 0, [HTTP_URL], False, "belongs to PID"),
+    ("owner unknown", (10123, None), True, HTTP_URL, OWN + NOBODY, 0, [HTTP_URL], False,
+     "owner of port 10123 unknown"),
+    ("no listener", (10123, None), True, HTTP_URL, "", 0, [HTTP_URL], False, "no listener found on port 10123"),
+    ("ss fails", (10123, None), True, HTTP_URL, OWN, 1, [HTTP_URL], False, "no listener found on port 10123"),
+    ("no ss", (10123, None), True, HTTP_URL, None, 0, [HTTP_URL], False, "'ss' not found"),
+]
+
+
+@pytest.mark.parametrize("name,ports,running,url,listeners,status,probes,web,reason", ANSWERS,
+                         ids=[a[0] for a in ANSWERS])
+@pytest.mark.parametrize("implementation", ["python", "bash"])
+def test_an_answer_on_a_host_port_counts_only_from_this_images_qemu(
+        world, procs, monkeypatch, capsys, repo_root, implementation, name, ports, running, url, listeners,
+        status, probes, web, reason):
+    pids = {"own": world.qemu().pid if running else 999999999, "other": procs(["sleep", "60"]).pid}
+    if listeners is None:
+        tools = world.tmp / "tools"
+        tools.mkdir()
+        for tool in set(os.listdir("/usr/bin")) - {"ss"}:
+            os.symlink("/usr/bin/" + tool, str(tools / tool))
+        monkeypatch.setenv("PATH", "%s:%s" % (world.bindir, tools))
+    else:
+        (world.tmp / "listeners").write_text(listeners % pids)
+        stub(world.bindir, "ss", 'cat "%s"; exit %d' % (world.tmp / "listeners", status))
+    monkeypatch.setenv("CURL_OK", url)
+    # CHECK_TIMEOUT 10: two rounds, the clock advances 10 s per reading
+    if implementation == "bash":
+        fake_date(world)
+        res = subprocess.run(["bash", "-c", 'source ./firmae.config; source "$1"; CHECK_TIMEOUT=10; shift; '
+                              'check_hostfwd "$@"', "_", str(repo_root / "scripts/hostfwd_check.sh"), IID]
+                             + [str(p or "") for p in ports], cwd=str(world.root), capture_output=True, text=True,
+                             timeout=60)
+        assert res.returncode == 0, res.stderr
+        got, err = res.stdout.split()[:3], res.stderr
+    else:
+        r = check.check_hostfwd(str(world.root / "scratch"), IID, *ports, 10, clock=FakeClock())
+        got, err = [r.ip, str(r.ping).lower(), str(r.web).lower()], capsys.readouterr().err
+    assert got == (["127.0.0.1", "true", "true"] if web else ["None", "false", "false"])
+    calls = world.netlog.read_text().splitlines() if world.netlog.exists() else []
+    assert calls == [CURL + (HTTPS if p.startswith("https") else "") + p for p in probes]
+    assert reason in err and bool(reason) == bool(err)
 
 
 def test_tap_prefix_is_the_one_of_firmae_config(world, tmp_path):

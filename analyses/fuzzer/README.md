@@ -1,7 +1,6 @@
 This directory contains analyses for the FirmAE system.
 
 * `fuzzer.py`: This is a main script for testing command injection and buffer overflow vulnerability.
-* `hnap_pair`: Default key-value pair information for a HNAP request.
 * `login.py`: This script helps to login the webpages on the emulated firmware.
 
 Fuzzer works with two steps to find command injection and one step for buffer overflow.

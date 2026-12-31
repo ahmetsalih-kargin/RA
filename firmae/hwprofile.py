@@ -147,6 +147,8 @@ try:
 except ImportError:          # Windows
     resource = None
 
+from firmae import hwserial
+
 SCHEMA = 1
 
 # ---------------------------------------------------------------- limits
@@ -182,8 +184,6 @@ MAX_PATH_TAIL = 240               # characters after "/dev/" etc.
 
 IGNORE = "ignore"
 PERIPHERALS = ("i2c", "spi", "gpio", "watchdog", "led", "mtd", "nvram", "uart", "wlan", "other")
-MODULE_CLASSES = ("watchdog", "i2c", "spi", "gpio", "led", "wlan", "ethernet", "mtd", "usb",
-                  "netfilter", "other")
 
 # (pattern, class); "x*" is a prefix, anything else an exact path. First match wins.
 PATH_RULES = (
@@ -302,10 +302,9 @@ PERIPHERAL_SUPPORT = {
 }
 
 # dynamic["events"] kinds -> class; kinds whose samples are searched for
-# /dev paths and *.ko names; kinds that belong to no class (notes only)
+# /dev paths and *.ko names. All other kinds belong to no class (notes only).
 EVENT_CLASSES = {"gpio_error": "gpio", "watchdog_error": "watchdog", "mtd_error": "mtd"}
 EVENTS_WITH_PATHS = ("device_open_failed", "no_such_device", "module_load_failed")
-GENERAL_EVENTS = ("hook_register_failed", "segfault", "kernel_panic")
 
 NOTE_IOCTL = ("ioctl_hints are string-level hints (request names found as text), "
               "not observed ioctl calls")
@@ -899,15 +898,6 @@ MAX_EXEC_EVIDENCE = 50            # exec entries turned into evidence (by count)
 _EXEC_CMD_RX = re.compile(r"[A-Za-z0-9_.+-]{1,64}\Z")
 
 
-def _exec_tools():
-    """(HW_TOOLS, exec_device_arg) of firmae.hwserial, or ({}, None)."""
-    try:
-        from firmae.hwserial import HW_TOOLS as tools, exec_device_arg as check
-    except Exception:           # ImportError (missing, older or fake hwserial), broken module
-        return {}, None
-    return (tools if isinstance(tools, dict) else {}), (check if callable(check) else None)
-
-
 def _exec_evidence(ex, exec_refs, notes):
     """Evidence from dynamic["exec"] (analyze-mode command lines). /dev
     arguments are classified with classify_path, the same rules as the static
@@ -915,10 +905,9 @@ def _exec_evidence(ex, exec_refs, notes):
     filled: this evidence can never make a class "covered" or "failing"."""
     if not ex:
         return
-    tools, check = _exec_tools()
     devs = []
     for dev, info in _dict(ex, "device_args").items():
-        if check is None or not isinstance(dev, str) or check(dev) != dev:
+        if not isinstance(dev, str) or hwserial.exec_device_arg(dev) != dev:
             continue
         cls = classify_path(dev)
         if cls not in exec_refs:                       # IGNORE / not /dev
@@ -932,7 +921,7 @@ def _exec_evidence(ex, exec_refs, notes):
         exec_refs[cls].append(((5, n, dev), "runtime-exec: %s %s x%d" % (",".join(cmds) or "?", dev, -n)))
     hw = []
     for tool, n in _dict(ex, "hw_tools").items():
-        cls = tools.get(tool) if isinstance(tool, str) else None
+        cls = hwserial.HW_TOOLS.get(tool) if isinstance(tool, str) else None
         if cls in exec_refs and _int(n):
             hw.append((-_int(n), tool, cls))
     for n, tool, cls in sorted(hw)[:MAX_EXEC_EVIDENCE]:
@@ -1306,30 +1295,15 @@ def _read_profile(path):
 
 
 def _scan_serial(paths, deadline=None):
-    """(dynamic or None, notes). firmae.hwserial is optional; `deadline`
-    (time.monotonic() value) is passed on when hwserial accepts it."""
-    try:
-        from firmae.hwserial import scan_serial_logs
-    except Exception as e:      # ImportError, or a broken module
-        return None, ["hwserial unavailable (%s: %s); dynamic section empty" % (type(e).__name__, e)]
+    """(dynamic or None, notes). `deadline`: time.monotonic() value. An error of
+    the scan is only a note: the static part is still worth writing."""
     paths = list(paths)
     # [hwmock] records count only when the HOST enabled libhwmock for the run
     # that wrote every one of these logs (marker next to each log; see
     # firmae.hwserial "libhwmock trace"); never on the guest's word
+    hwmock = bool(paths) and all(hwserial.hwmock_marker_present(p) for p in paths)
     try:
-        from firmae.hwserial import hwmock_marker_present
-        hwmock = bool(paths) and all(hwmock_marker_present(p) for p in paths)
-    except Exception:
-        hwmock = False
-    kw = {"hwmock": True} if hwmock else {}
-    try:
-        if deadline is None:
-            dynamic = scan_serial_logs(paths, **kw)
-        else:
-            try:
-                dynamic = scan_serial_logs(paths, deadline=deadline, **kw)
-            except TypeError:   # older hwserial without the keyword
-                dynamic = scan_serial_logs(paths)
+        dynamic = hwserial.scan_serial_logs(paths, deadline=deadline, hwmock=hwmock)
     except Exception as e:
         return None, ["serial log scan failed (%s: %s); dynamic section empty" % (type(e).__name__, e)]
     if not isinstance(dynamic, dict):

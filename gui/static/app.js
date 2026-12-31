@@ -100,10 +100,8 @@
       "guide.stepTodo": "Gerekli",
       "toast.cmdCopied": "Komut panoya kopyalandı",
       "status.loading": "Yükleniyor...",
-      "status.ready": "Hazır",
       "common.refresh": "Yenile",
       "common.inspect": "İncele",
-      "common.open": "Aç",
       "common.none": "Kayıt yok",
       "kpi.firmwares": "Firmware Dosyaları",
       "kpi.firmwaresSub": "firmwares/ dizini",
@@ -296,10 +294,8 @@
       "guide.stepTodo": "Needed",
       "toast.cmdCopied": "Command copied to clipboard",
       "status.loading": "Loading...",
-      "status.ready": "Ready",
       "common.refresh": "Refresh",
       "common.inspect": "Inspect",
-      "common.open": "Open",
       "common.none": "No records",
       "kpi.firmwares": "Firmware Files",
       "kpi.firmwaresSub": "firmwares/ directory",
@@ -608,6 +604,29 @@
     return el("span", { class: `pill ${cls}`, text: label });
   }
 
+  function checkRow(title, sub, cls, badge) {
+    return el("div", { class: "check-row" }, [
+      el("div", { class: "check-row-left" }, [
+        el("strong", { text: title }),
+        el("small", { text: sub }),
+      ]),
+      el("span", { class: `pill ${cls}`, text: badge }),
+    ]);
+  }
+
+  // One image of scratch/. The two tables differ only in the cells in the middle.
+  function scratchRow(item, middle, inspect) {
+    return el("tr", {}, [
+      el("td", { class: "mono", text: `#${item.iid}` }),
+      el("td", { text: item.brand || "—" }),
+      el("td", { class: "mono", text: item.name || "—" }),
+      el("td", {}, el("span", { class: "pill pill-blue", text: item.architecture })),
+      ...middle,
+      el("td", {}, renderHwSummaryPill(item.hw_profile)),
+      el("td", {}, el("button", { class: "btn btn-ghost btn-sm", text: t("common.inspect"), onclick: inspect })),
+    ]);
+  }
+
   // ------------------------------------------------------------------ navigation
   function switchTab(tabName) {
     state.activeTab = tabName;
@@ -844,17 +863,7 @@
       },
     ];
 
-    rows.forEach((r) => {
-      list.appendChild(
-        el("div", { class: "check-row" }, [
-          el("div", { class: "check-row-left" }, [
-            el("strong", { text: r.title }),
-            el("small", { text: r.sub }),
-          ]),
-          el("span", { class: `pill ${r.cls}`, text: r.badge }),
-        ])
-      );
-    });
+    rows.forEach((r) => list.appendChild(checkRow(r.title, r.sub, r.cls, r.badge)));
 
     renderDashboardScratch();
     renderDashboardJobs();
@@ -955,33 +964,14 @@
       return;
     }
     recent.forEach((item) => {
-      body.appendChild(
-        el("tr", {}, [
-          el("td", { class: "mono", text: `#${item.iid}` }),
-          el("td", { text: item.brand || "—" }),
-          el("td", { class: "mono", text: item.name || "—" }),
-          el("td", {}, el("span", { class: "pill pill-blue", text: item.architecture })),
-          el("td", {}, [
-            el("span", {
-              class: `pill ${item.web ? "pill-green" : item.ping ? "pill-amber" : "pill-rose"}`,
-              text: item.web ? "Web OK" : item.ping ? "Ping only" : "Unreachable",
-            }),
-          ]),
-          el("td", {}, renderHwSummaryPill(item.hw_profile)),
-          el(
-            "td",
-            {},
-            el("button", {
-              class: "btn btn-ghost btn-sm",
-              text: t("common.inspect"),
-              onclick: () => {
-                switchTab("emulations");
-                inspectIid(item.iid);
-              },
-            })
-          ),
-        ])
-      );
+      const reach = el("span", {
+        class: `pill ${item.web ? "pill-green" : item.ping ? "pill-amber" : "pill-rose"}`,
+        text: item.web ? "Web OK" : item.ping ? "Ping only" : "Unreachable",
+      });
+      body.appendChild(scratchRow(item, [el("td", {}, reach)], () => {
+        switchTab("emulations");
+        inspectIid(item.iid);
+      }));
     });
   }
 
@@ -1402,27 +1392,11 @@
         addrCell.textContent = item.ip || "—";
       }
 
-      body.appendChild(
-        el("tr", {}, [
-          el("td", { class: "mono", text: `#${item.iid}` }),
-          el("td", { text: item.brand || "—" }),
-          el("td", { class: "mono", text: item.name || "—" }),
-          el("td", {}, el("span", { class: "pill pill-blue", text: item.architecture })),
-          addrCell,
-          el("td", {}, el("span", { class: `pill ${item.ping ? "pill-green" : "pill-muted"}`, text: item.ping ? "true" : "false" })),
-          el("td", {}, el("span", { class: `pill ${item.web ? "pill-green" : "pill-rose"}`, text: item.web ? "true" : "false" })),
-          el("td", {}, renderHwSummaryPill(item.hw_profile)),
-          el(
-            "td",
-            {},
-            el("button", {
-              class: "btn btn-ghost btn-sm",
-              text: t("common.inspect"),
-              onclick: () => inspectIid(item.iid),
-            })
-          ),
-        ])
-      );
+      body.appendChild(scratchRow(item, [
+        addrCell,
+        el("td", {}, el("span", { class: `pill ${item.ping ? "pill-green" : "pill-muted"}`, text: item.ping ? "true" : "false" })),
+        el("td", {}, el("span", { class: `pill ${item.web ? "pill-green" : "pill-rose"}`, text: item.web ? "true" : "false" })),
+      ], () => inspectIid(item.iid)));
     });
   }
 
@@ -1717,17 +1691,8 @@
         cls: dock.apparmor ? "pill-amber" : "pill-muted",
       },
     ];
-    rows.forEach((r) => {
-      list.appendChild(
-        el("div", { class: "check-row" }, [
-          el("div", { class: "check-row-left" }, [
-            el("strong", { text: r.title }),
-            el("small", { text: r.sub }),
-          ]),
-          el("span", { class: `pill ${r.cls}`, text: r.cls === "pill-green" ? "OK" : r.cls === "pill-rose" ? "NO" : "INFO" }),
-        ])
-      );
-    });
+    const badges = { "pill-green": "OK", "pill-rose": "NO" };
+    rows.forEach((r) => list.appendChild(checkRow(r.title, r.sub, r.cls, badges[r.cls] || "INFO")));
 
     const body = document.getElementById("dockerContainersBody");
     body.innerHTML = "";

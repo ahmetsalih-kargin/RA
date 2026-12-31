@@ -273,8 +273,8 @@ def test_get_network_list_without_firmae_net_prunes_duplicate_ips(firmae_env):
 # --------------------------------------------------------------------------
 # Acceptable guest addresses (audit B1): the guest reports its addresses in
 # the serial log; the host probes them as root and routes them to a TAP
-# device. One definition at three layers: makeNetwork.isGuestIpv4,
-# firmae.check.usable_guest_ip, emu_guest_ipv4 in scripts/emulate.sh.
+# device. One definition (firmae/guestaddr.py) for makeNetwork.isGuestIpv4 and
+# firmae.check.usable_guest_ip, and emu_guest_ipv4 in scripts/emulate.sh.
 # --------------------------------------------------------------------------
 
 def el(ip):
@@ -335,6 +335,8 @@ def test_unusable_address_warnings_are_bounded(capsys):
     (["192.168.0.1", "10.0.0.1", "192.168.0.2", "10.0.0.2"], ["192.168.0.1", "10.0.0.1"]),
     # .0 -> host .1; guest .1 would be that host address
     (["192.168.0.0", "192.168.0.1"], ["192.168.0.0"]),
+    # the other way round only the host address collides: .1 -> host .2, .0 -> host .1
+    (["192.168.0.1", "192.168.0.0"], ["192.168.0.1"]),
     # the same guest address on two devices (FIRMAE_NET) is no collision
     (["192.168.0.1", "192.168.0.1"], ["192.168.0.1", "192.168.0.1"]),
     (["192.168.0.1", "192.168.1.1", "192.168.0.3"], ["192.168.0.1", "192.168.1.1", "192.168.0.3"]),

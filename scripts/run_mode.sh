@@ -5,13 +5,13 @@
 # user's terminal process group, so Ctrl-C reaches them as before. analyze has a
 # session of its own; the pipeline sends it SIGTERM.
 #
-# usage: run_mode.sh <mode> <IID> <ARCH> <BRAND> <IP> <WEB_RESULT> <PING_RESULT> <PSQL_IP>
+# usage: run_mode.sh <mode> <IID> <ARCH> <BRAND> <IP> <WEB_RESULT> <PING_RESULT>
 
 set -e
 set -u
 
-if [ $# -ne 8 ]; then
-    echo "usage: $0 <mode> <IID> <ARCH> <BRAND> <IP> <WEB_RESULT> <PING_RESULT> <PSQL_IP>"
+if [ $# -ne 7 ]; then
+    echo "usage: $0 <mode> <IID> <ARCH> <BRAND> <IP> <WEB_RESULT> <PING_RESULT>"
     exit 2
 fi
 OPTION=${1}
@@ -21,7 +21,6 @@ BRAND=${4}
 IP=${5}
 WEB_RESULT=${6}
 PING_RESULT=${7}
-PSQL_IP=${8}
 
 if [ -e ./firmae.config ]; then
     source ./firmae.config
@@ -125,7 +124,7 @@ if [ "${OPTION}" = "analyze" ]; then
         EMU_PID=$!
         # emulation_runs: QEMU is not visible in there. We watch the emulation out
         # here, and QEMU must be there after the answer (QEMU_PID below).
-        "${CONTAINED[@]}" bash -c 'source ./firmae.config && emulation_runs () { :; } && check_network "$1" "$2" false' \
+        "${CONTAINED[@]}" bash -c 'source ./firmae.config && emulation_runs () { :; } && check_network "$1" "$2"' \
             _ "${IID}" "${IP}" > "${LOG_DIR}/web_check" &
         CHECK_PID=$!
         if ! await "${CHECK_PID}" "${EMU_PID}"; then
@@ -156,7 +155,7 @@ if [ "${OPTION}" = "analyze" ]; then
         # that for a guest that reboots.
         GUEST_LIMIT=`guest_limit "${IID}"`
         (cd analyses && exec "${CONTAINED[@]}" "FIRMAE_GUEST_LIMIT=${GUEST_LIMIT}" \
-            ./analyses_all.sh "${IID}" "${BRAND}" "${IP}" "${PSQL_IP}") &
+            ./analyses_all.sh "${IID}" "${BRAND}" "${IP}") &
         TOOLS_PID=$!
         watch_guest "${IP}" "${DEV}" "${GUEST_LIMIT}" 9<&- &> /dev/null &
         WATCH_PID=$!                   # ends with us (end_analysis)
@@ -211,7 +210,7 @@ elif [ "${OPTION}" = "debug" ]; then
         IP=`cat "${WORK_DIR}/ip"`
         "./scratch/${IID}/run_debug.sh" &
         EMU_PID=$!
-        check_network "${IID}" "${IP}" true
+        check_network "${IID}" "${IP}"
 
         sleep 10
         debug_rc=0
@@ -242,14 +241,14 @@ elif [ "${OPTION}" = "run" ]; then
         ) &
     else
         # IP is empty when the network was not reachable: check_network returns at once
-        check_network "${IID}" "${IP}" false &
+        check_network "${IID}" "${IP}" &
     fi
     "${WORK_DIR}/run.sh"
 elif [ "${OPTION}" = "boot" ]; then
     # ================================
     # boot debug mode
     # ================================
-    BOOT_KERNEL_PATH=`get_boot_kernel "${ARCH}" true`
+    BOOT_KERNEL_PATH=`get_boot_kernel "${ARCH}"`
     BOOT_KERNEL=./binaries/`basename "${BOOT_KERNEL_PATH}"`
     echo -e "[\033[32m+\033[0m] Connect with gdb-multiarch -q ${BOOT_KERNEL} -ex='target remote 127.0.0.1:1234'"
     "${WORK_DIR}/run_boot.sh"

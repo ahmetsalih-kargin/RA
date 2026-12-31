@@ -3,10 +3,8 @@
 import sys
 import re
 import os
-import selenium
 import time
 from selenium import webdriver
-from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.common.by import By
 
 # typical netgear firmwares...

@@ -157,11 +157,6 @@ def properties(req):
     return props
 
 
-def describe(environ=None):
-    """One line for the log: "MemoryMax=2G MemorySwapMax=0 ..." or ""."""
-    return " ".join(properties(requested(environ)))
-
-
 def _token(token):
     if token is None:
         token = os.urandom(4).hex()

@@ -102,7 +102,7 @@ def read_hostfwd(name, dir_fd=None):
 
 
 def emulation_state(scratch_dir, iid, run_alive=None):
-    """hostfwd_emulation_state: "running" (this image's QEMU runs), "starting"
+    """State of the emulation: "running" (this image's QEMU runs), "starting"
     (not yet, but run.sh is still there; without `run_alive` we cannot tell,
     so also "starting") or "dead" (run.sh gone and no QEMU of this image)."""
     if procutil.qemu_pids(scratch_dir, iid):

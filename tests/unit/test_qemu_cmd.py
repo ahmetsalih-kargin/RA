@@ -5,20 +5,21 @@ qemuCmd() and compare the resulting scratch/<IID>/emulation.conf byte-for-byte
 with the golden files. Until Phase 4.4 qemuCmd() returned a generated run.sh;
 those Phase 0 goldens (run_sh_*.expected) stay as the reference of
 tests/unit/test_emulate_equivalence.py, which runs the old script and the new
-wrapper + scripts/emulate.sh side by side. Here, the QEMU network arguments
-emulate.sh builds from the new data are also checked against the network
-arguments of the Phase 0 run.sh.
+wrapper + scripts/emulate.sh side by side. What QEMU gets for the NICs is
+checked on scripts/emulate.sh itself, with a stub QEMU (qemu_net).
 """
 
 import re
 
 import pytest
 
+from emulation_world import free_ports, qemu_net  # noqa: F401  (qemu_net is a fixture)
 from scripts import makeNetwork as mn
 
 pytestmark = pytest.mark.characterization
 
 INIT = "rdinit=/firmadyne/preInit.sh"
+linux = pytest.mark.linux
 
 
 def fixture_emulation(read_fixture, name, arch, end):
@@ -57,12 +58,6 @@ def test_the_data_gives_the_phase0_values(name, arch, end, read_fixture, firmae_
                       ("net_interface", "net_interface")):
         assert 'echo "%s" > ${WORK_DIR}/image/firmadyne/%s\n' % (spec[key], path) in old
     assert " %s rw debug " % spec["qemu_init"] in old
-    # the NIC arguments: those of the old QEMU line, without the trailing " &";
-    # new: downscript=no (without it QEMU starts /etc/qemu-ifdown at exit)
-    old_net = [l for l in old.splitlines() if "-netdev" in l][-1].strip()[:-2]
-    assert old_net.count(",script=no") == 1 and "downscript" not in old_net
-    old_net = old_net.replace(",script=no", ",script=no,downscript=no")
-    assert mn.renderNics(spec["arch"], spec["nics"], spec["hostfwd"]) == old_net
     for (host_ip, guest_ip, vlan) in spec["nets"]:
         assert "sudo ip addr add %s/24 dev ${HOSTNETDEV_0}" % host_ip in old
         if vlan is None:
@@ -96,24 +91,25 @@ def test_the_wrapper_has_no_logic_of_its_own():
     ]
 
 
-def test_arm_with_firmae_net_uses_single_nic(firmae_env):
-    out = mn.qemuNetworkConfig("arm", [], False, [])
-    assert out == "-device virtio-net-device,netdev=net0 -netdev socket,id=net0,listen=127.0.0.1:20000"
+@linux
+def test_arm_with_firmae_net_uses_single_nic(firmae_env, qemu_net):
+    out = qemu_net(mn.qemuCmd(7, [], [], "None", "arm", "el", INIT, False))
+    assert out == "-device virtio-net-device,netdev=net0 -netdev socket,id=net0,listen=127.0.0.1:20028"
 
 
-def test_placeholder_nics_listen_on_loopback_in_a_per_image_port_range(firmae_env):
+@linux
+def test_placeholder_nics_listen_on_loopback_in_a_per_image_port_range(firmae_env, qemu_net):
     """Phase 5 (SECURITY.md S8): placeholder NICs used the fixed ports 2000-2003 on
     ALL interfaces, so two emulations collided and the sockets were reachable
     from the LAN. Now: 127.0.0.1, ports 20000 + 4*(IID % 10000) + n."""
     net = [("192.168.0.1", "eth0", None, None, "br0")]
-    out = mn.qemuNetworkConfig("mips", net, False, [], iid=7)
+    out = qemu_net(mn.qemuCmd(7, net, [], "normal", "mips", "el", INIT, False))
+    tap = re.search(r"ifname=(f[0-9a-f]{8}0),", out).group(1)
     assert out == (
-        "-device e1000,netdev=net0 -netdev tap,id=net0,ifname=${TAPDEV_0},script=no,downscript=no "
+        "-device e1000,netdev=net0 -netdev tap,id=net0,ifname=" + tap + ",script=no,downscript=no "
         "-device e1000,netdev=net1 -netdev socket,id=net1,listen=127.0.0.1:20029 "
         "-device e1000,netdev=net2 -netdev socket,id=net2,listen=127.0.0.1:20030 "
         "-device e1000,netdev=net3 -netdev socket,id=net3,listen=127.0.0.1:20031")
-    nics, _ = mn.nicLayout("mips", net, False, [], iid=7)
-    assert nics == [("tap", 0), ("socket", 20029), ("socket", 20030), ("socket", 20031)]
 
 
 def test_placeholder_port_ranges_of_different_images_do_not_overlap():
@@ -126,18 +122,19 @@ def test_placeholder_port_ranges_of_different_images_do_not_overlap():
     assert mn.placeholderPort(9999, 3) == mn.PLACEHOLDER_PORT_MAX
 
 
-def test_user_network_is_isolated_and_forwards_on_loopback_only(firmae_env):
+@linux
+def test_user_network_is_isolated_and_forwards_on_loopback_only(firmae_env, qemu_net):
     """Phase 5 (SECURITY.md S8): DHCP-mode firmware used to get hostfwd on ports
     80/443 of ALL interfaces and unrestricted access to the host's network."""
     net = [("10.0.2.15", "eth0", None, None, "br0")]
-    out = mn.qemuArchNetworkConfig(0, 0, "mips", net[0], True,
-                                   [("tcp", "0.0.0.0", 8080), ("udp", "0.0.0.0", 80)],
-                                   hostfwd=[("tcp", 80, 10000), ("tcp", 443, 10001),
-                                            ("tcp", 8080, 10002)])
-    assert out == ("-device e1000,netdev=net0 -netdev user,id=net0,restrict=on,"
-                   "hostfwd=tcp:127.0.0.1:10000-:80,hostfwd=tcp:127.0.0.1:10001-:443,"
-                   "hostfwd=tcp:127.0.0.1:10002-:8080")
-    assert "restrict=on" in out
+    a, b, c = free_ports(3)
+    out = qemu_net(mn.qemuCmd(1, net, [("tcp", "0.0.0.0", 8080), ("udp", "0.0.0.0", 80)], "normal",
+                              "mips", "el", INIT, True, [("tcp", 80, a), ("tcp", 443, b), ("tcp", 8080, c)]))
+    nic, *others = out.split(" -device ")
+    assert nic == ("-device e1000,netdev=net0 -netdev user,id=net0,restrict=on,"
+                   "hostfwd=tcp:127.0.0.1:%d-:80,hostfwd=tcp:127.0.0.1:%d-:443,"
+                   "hostfwd=tcp:127.0.0.1:%d-:8080" % (a, b, c))
+    assert len(others) == 3 and all("-netdev socket," in o for o in others)
     rules = re.findall(r"hostfwd=[^, ]+", out)
     assert len(rules) == 3
     assert all(r.startswith("hostfwd=tcp:127.0.0.1:") for r in rules)
@@ -145,14 +142,15 @@ def test_user_network_is_isolated_and_forwards_on_loopback_only(firmae_env):
     assert "0.0.0.0" not in out and "hostfwd=tcp:-" not in out
 
 
-def test_user_network_without_hostfwd_chooses_loopback_ports(firmae_env):
+@linux
+def test_user_network_without_hostfwd_chooses_loopback_ports(firmae_env, qemu_net):
     """hostfwd=None: the ports come from chooseHostPorts() -- guest 80, 443 and
     the extra guest ports (80 is never repeated), on free host ports in
-    HOSTFWD_PORT_MIN..MAX, loopback only. hostfwd=[]: restrict=on and no rule
-    (another NIC carries the forwards)."""
+    HOSTFWD_PORT_MIN..MAX, loopback only. (A user NIC without rules:
+    test_only_one_user_nic_carries_the_forwards in test_dhcp_ports.py.)"""
     net = [("10.0.2.15", "eth0", None, None, "br0")]
-    out = mn.qemuArchNetworkConfig(0, 0, "mips", net[0], True,
-                                   [("tcp", "0.0.0.0", 8080), ("udp", "0.0.0.0", 80)], iid=7)
+    out = qemu_net(mn.qemuCmd(7, net, [("tcp", "0.0.0.0", 8080), ("udp", "0.0.0.0", 80)], "normal",
+                              "mips", "el", INIT, True))
     assert "restrict=on" in out
     rules = re.findall(r"hostfwd=(\w+):127\.0\.0\.1:(\d+)-:(\d+)", out)
     assert [(p, int(g)) for (p, _h, g) in rules] == [("tcp", 80), ("tcp", 443), ("tcp", 8080)]
@@ -161,18 +159,15 @@ def test_user_network_without_hostfwd_chooses_loopback_ports(firmae_env):
     assert all(mn.HOSTFWD_PORT_MIN <= h <= mn.HOSTFWD_PORT_MAX for h in hosts)
     assert out.count("hostfwd=") == 3 and "hostfwd=tcp::" not in out
 
-    none = mn.qemuArchNetworkConfig(0, 0, "mips", net[0], True, [("tcp", "0.0.0.0", 8080)],
-                                    hostfwd=[])
-    assert none == "-device e1000,netdev=net0 -netdev user,id=net0,restrict=on"
-
 
 def test_unmatched_interface_is_guessed_by_position(firmae_env, capsys):
     net = [("192.168.0.1", "br0", None, None, "br0")]   # ifaceNo("br0") == 0 -> matched
-    assert "ifname=${TAPDEV_0}" in mn.qemuNetworkConfig("mips", net, False, [])
+    assert mn.nicLayout("mips", net, False, [], 0, [])[0][0] == ("tap", 0)
+    assert "Unmatched" not in capsys.readouterr().out
     net = [("192.168.0.1", "lan", None, None, "lan")]   # ifaceNo("lan") == -1 -> guessed
-    out = mn.qemuNetworkConfig("mips", net, False, [])
+    nics, _ = mn.nicLayout("mips", net, False, [], 0, [])
     assert "Warning: Unmatched interface" in capsys.readouterr().out
-    assert out.startswith("-device e1000,netdev=net0 -netdev tap,id=net0,ifname=${TAPDEV_0}")
+    assert nics[0] == ("tap", 0)
 
 
 def test_vlan_and_host_address_are_recorded_per_network(firmae_env):

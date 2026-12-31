@@ -14,9 +14,16 @@
 >   İlk QEMU komutunu `qemu.py` kurar. `limits.py` isteğe bağlı cgroup v2
 >   sınırlarını denetler. `slots.py` eşzamanlı iş sayısını sınırlar ve
 >   `lockprune.py` boşta kalan firmware kilitlerini temizler. `dbhost.py`
->   Docker'da kullanılan veritabanı adresini denetler.
+>   Docker'da kullanılan veritabanı adresini denetler. `settings.py` birden çok
+>   programın okuduğu ayarların kuralını taşır (`FIRMAE_MAX_PARALLEL`,
+>   `FIRMAE_SLOT_TIMEOUT`, `FIRMAE_TIMEOUT_*`, `FIRMAE_HWMOCK`). Onu işlem hattı,
+>   `makeNetwork.py`, `docker-helper.py` ve panel kullanır. `guestaddr.py` ana
+>   makinenin hangi konuk adreslerini yoklayabileceğini belirler. Kuralın Bash
+>   karşılığı `scripts/emulate.sh` içindeki `emu_guest_ipv4` işlevidir ve
+>   `tests/unit/test_network_parse.py` ikisini karşılaştırır. `hwprofile.py`,
+>   `hwserial.py` ve `hwreport.py` donanım profilini ve raporunu üretir (§9).
 > - **Hâlâ öneri (uygulanmadı):** `proc.py`, `resources.py` (ResourceStack + journal),
->   `signals.py`, `storage.py`, `network.py`, `metrics.py`, `hwprofile.py`,
+>   `signals.py`, `storage.py`, `network.py`, `metrics.py`,
 >   `stages/*`, tek QEMU oluşturucu olarak `QemuSpec`, `-pidfile`,
 >   `ip netns` yalıtımı, peripheral emülasyonu
 >   (§9); `tests/integration/`. Faz 4.3–4.5 asgari kapsamda uygulandı: `firmae/image.py`
@@ -84,8 +91,9 @@ Temel özellikler ve sorunlar (ayrıntı: `SECURITY.md`, Aşama 1 raporu):
 
 ## 3. Önerilen klasör yapısı
 
-> **Gerçek durum:** bu ağaçtan yalnızca `firmae/{__main__,config,errors,log,pipeline,state}.py` var;
-> geri kalan modüller ve `stages/` önerilmiştir, yazılmamıştır. `tests/` altında yalnızca `unit/` ve `fixtures/` var (`integration/` yok).
+> **Gerçek durum:** bu ağaçtan `firmae/{__main__,config,errors,log,state,qemu,hwprofile}.py` var.
+> `stages/` yok, `image.py` ve `check.py` doğrudan `firmae/` altındadır. Ağaçta görünmeyen modüller
+> belgenin başındaki listededir. Geri kalanlar önerilmiştir, yazılmamıştır. `tests/` altında yalnızca `unit/` ve `fixtures/` var (`integration/` yok).
 
 ```
 FirmAE/
@@ -227,7 +235,7 @@ tutulur; böylece PID yeniden kullanılmışsa yanlış süreç öldürülmez.
 konteyner başına Docker sınırlarını ve kendi işçi havuzu için eşzamanlılık sınırını kullanır.
 [Ayarlar ve örnekler](README.md#kaynak-sınırlarını-ayarla)
 
-**Portlar (§8).** Sabit hostfwd portları kaldırıldı (kod + birim test; gerçek DHCP koşusu yok): host portları `127.0.0.1`'de 10000-19999 aralığından, IID başına 40'lık bloktan (`hostfwdBlock(IID)` * 40'tan başlayarak, IID'nin tamamı kullanılır: 250'nin katı kadar farklı IID aynı bloğa düşmez; blok 80, 443 ve en çok 32 ek port için yeter), her biri bind edilerek boşluğu sınanarak seçilir (`makeNetwork.py` `chooseHostPorts`). Eşleme `scratch/<IID>/hostfwd` dosyasına, satır başına `<tcp|udp> <guest portu> <host portu>` biçiminde, symlink izlenmeden yazılır; `check_emulation.sh` onu katı doğrular. Yer tutucu NIC soketleri 20000-59999 aralığındadır, hostfwd aralığıyla çakışmaz. Boşluk sınaması ile QEMU'nun bind'i arasında yarış (TOCTOU) **kabul edilmiştir**: üretilen `run.sh` TCP portlarını QEMU'dan önce yeniden sınar, port o arada alınmışsa QEMU zaten başlamaz. Çoklu NIC: hostfwd yalnız NIC yerleşimi bittikten sonra gerçekten yerleşmiş, DHCP IP'li tek user NIC'e verilir (`qemuNetworkConfigAndHostfwd`; aynı host portu iki kez iletilemez). `scratch/<IID>/hostfwd` o kurallardan değil, üretilen `run.sh`'nin `-netdev` satırlarından geri okunarak yazılır (`hostfwdRulesIn`): dosya varsa kurallar QEMU argümanlarında da vardır. Web denetimi (`scripts/hostfwd_check.sh`, `check_emulation.sh` ve `run_mode.sh` ortak): her denemeden önce emülasyonun yaşadığı (`qemu_pids`, `run.sh` pid'i, zombi denetimi) ve başarılı yanıttan sonra portun sahibinin bu IID'nin QEMU'su olduğu (`ss -Htlnp`) doğrulanır; `ss` yoksa ya da pid okunamıyorsa güvenli tarafta `web=false` + uyarı. slirp dinleyicisinin `ss -p`'de QEMU pid'iyle göründüğü gerçek QEMU ile **doğrulanmadı**.
+**Portlar (§8).** Sabit hostfwd portları kaldırıldı (kod + birim test; gerçek DHCP koşusu yok): host portları `127.0.0.1`'de 10000-19999 aralığından, IID başına 40'lık bloktan (`hostfwdBlock(IID)` * 40'tan başlayarak, IID'nin tamamı kullanılır: 250'nin katı kadar farklı IID aynı bloğa düşmez; blok 80, 443 ve en çok 32 ek port için yeter), her biri bind edilerek boşluğu sınanarak seçilir (`makeNetwork.py` `chooseHostPorts`). Eşleme `scratch/<IID>/hostfwd` dosyasına, satır başına `<tcp|udp> <guest portu> <host portu>` biçiminde, symlink izlenmeden yazılır; `check_emulation.sh` onu katı doğrular. Yer tutucu NIC soketleri 20000-59999 aralığındadır, hostfwd aralığıyla çakışmaz. Boşluk sınaması ile QEMU'nun bind'i arasında yarış (TOCTOU) **kabul edilmiştir**: `scripts/emulate.sh` TCP portlarını QEMU'dan önce yeniden sınar, port o arada alınmışsa QEMU zaten başlamaz. Çoklu NIC: hostfwd yalnız NIC yerleşimi bittikten sonra gerçekten yerleşmiş, DHCP IP'li tek user NIC'e verilir (`nicLayout`; aynı host portu iki kez iletilemez). `scratch/<IID>/hostfwd` o kurallardan değil, `emulation.conf` metnindeki `HOSTFWD` kayıtlarından geri okunarak yazılır (`hostfwdRulesIn`). `emulate.sh` QEMU'ya aynı kayıtları verir, bu nedenle dosyadaki her kural QEMU argümanlarında da vardır. Web denetimini `check_emulation.sh` için `firmae/check.py` (`check_hostfwd`) ve `firmae/hostfwd.py`, `run_mode.sh` için `scripts/hostfwd_check.sh` yapar. İkisi de yalnızca bu IID'nin QEMU'su çalışırken yoklar ve başarılı yanıttan sonra portun sahibinin o QEMU olduğunu (`ss -Htlnp`) doğrular; `ss` yoksa ya da pid okunamıyorsa güvenli tarafta `web=false` + uyarı. `run.sh` sürecinin hâlâ yaşadığına yalnızca Python tarafı bakar: süreç bitmiş ve QEMU kalmamışsa süre dolmadan durur. İkisinin aynı durumlarda aynı sonucu verdiğini `tests/unit/test_check_py.py` sınar. slirp dinleyicisinin `ss -p`'de QEMU pid'iyle göründüğü gerçek QEMU ile **doğrulanmadı**.
 
 **Kaynak sınırları:** `systemd-run --scope -p MemoryMax=… -p CPUQuota=…` mevcutsa QEMU
 bunun içinde başlatılır; mevcut değilse sınır **uygulanmadığı loglanır** (sessizce
@@ -359,8 +367,8 @@ için yükleme yolu **gerçek imajda denendi** (2026-12-02, Faz 6.4 keşfi): ker
 uClibc `ld.so` `/etc/ld.so.preload` dosyasını **okumuyor** (0.9.29 ve 0.9.32.1); `init=` eklemek
 işe yaramadı. Çalışan yol, init argümanını `init=/firmadyne/hwinit.sh` ile **değiştirmektir** (9.2.4).
 
-**Kullanılmayan bileşen:** `strace` ikilileri `firmae.config:28` (`BINARIES`) üzerinden
-`makeImage.sh` tarafından imaja `/firmadyne/strace` olarak kopyalanır, ancak depodaki hiçbir
+**Kullanılmayan bileşen:** `strace` ikilileri `firmae.config` içindeki `BINARIES` listesi üzerinden
+`firmae/image.py` tarafından imaja `/firmadyne/strace` olarak kopyalanır, ancak depodaki hiçbir
 script onu çağırmaz (`grep` ile doğrulandı; yalnızca `download.sh` indirir). Dinamik izleme
 için hazır bir altyapı yoktur; yalnızca ikili hazırdır.
 
@@ -641,26 +649,31 @@ aşımına uğradı); sonraki 5 koşuda tekrarlanmadı, nedeni bilinmiyor. Faz 6
 
 ```
 tests/
-├── conftest.py              # fixture'lar; root/QEMU yoksa ilgili testleri SKIP (açık nedenle)
+├── conftest.py              # fixture'lar; Linux veya root yoksa ilgili testleri SKIP (açık nedenle)
 ├── fixtures/
-│   ├── fake_qemu.py         # SIGTERM'i yok sayan / hemen çöken / log yazan sahte QEMU
-│   ├── serial_logs/         # gerçek initial serial log örnekleri (parse testleri)
-│   └── tarballs/            # path traversal, symlink, bozuk tar örnekleri (bellekte üretilir)
-├── unit/                    # root gerekmez
-│   ├── test_network_parse.py   # findPorts, findNonLoInterfaces, checkNetwork …
-│   ├── test_qemu_argv.py       # mevcut run.<arch>.sh komutlarıyla birebir eşitlik
-│   ├── test_proc.py            # timeout, SIGTERM→SIGKILL, zombie yok, süreç grubu
-│   ├── test_resources.py       # ters sıra, hata altında temizlik, journal kurtarma
-│   └── test_security.py        # dosya adı enjeksiyonu, tar traversal regresyonları
-└── integration/             # @pytest.mark.root — WSL2'de sudo ile
-    ├── test_image_lifecycle.py # loop/mount sayısı önce = sonra (normal/hata/SIGINT)
-    ├── test_network_lifecycle.py
-    └── test_emulation_smoke.py # gerçek firmware + binaries/ gerekir
+│   ├── serial/              # gerçek ve örnek seri loglar (ayrıştırma ve donanım profili)
+│   ├── generated/           # beklenen `emulation.conf`, `run.sh` sarmalayıcısı ve eski `run.sh`
+│   └── legacy/              # makeNetwork.py'nin Bash üreten son hali (eşdeğerlik testi)
+└── unit/                    # gerçek QEMU başlatılmaz, sistem komutlarının çoğu taklittir
+    ├── emulation_world.py           # taklit QEMU ve ağ komutları
+    ├── test_network_parse.py        # seri log ayrıştırıcıları, checkNetwork, konuk adresleri
+    ├── test_qemu_cmd.py             # emulation.conf ve emulate.sh'nin QEMU'ya verdiği ağ argümanları
+    ├── test_qemu_py.py, test_config_and_initial_qemu.py   # ilk emülasyonun QEMU argümanları
+    ├── test_procgroup.py            # zaman aşımı, sinyaller, süreç grubu
+    ├── test_lifecycle_functions.py  # firmae.config temizlik işlevleri
+    ├── test_getarch.py, test_makenetwork_security.py, test_audit_fixes.py   # güvenlik regresyonları
+    ├── test_settings.py             # ortak FIRMAE_* ayarları
+    └── …                            # öteki dosyaların başında neyi sınadıkları yazar
 ```
 
-Kaynak sızıntısı doğrulaması her entegrasyon testinde aynı yöntemle yapılır: test öncesi ve
-sonrası `losetup -a`, `ip -o link`, `findmnt`, `/proc` altındaki alt süreçler, açık fd sayısı
-ve `scratch/IID/tmp` karşılaştırılır; fark sıfır olmalıdır.
+Birkaç test root ister (`root` işareti) ve root yoksa atlanır.
+
+**Yazılmayanlar.** Bu belgenin ilk hali kaynak yığını için `test_resources.py` ve `tests/integration/`
+altında üç dosya (`test_image_lifecycle.py`, `test_network_lifecycle.py`, `test_emulation_smoke.py`)
+öneriyordu. Bunlar yok. Gerçek firmware ile yapılan denemeler otomatik test değildir, elle yapılır ve
+`TEST_REPORT.md` içine yazılır. (Öneri) Entegrasyon testleri yazılırsa test öncesi ve sonrası
+`losetup -a`, `ip -o link`, `findmnt`, `/proc` altındaki alt süreçler, açık fd sayısı ve
+`scratch/IID/tmp` karşılaştırılır; fark sıfır olmalıdır.
 
 ---
 

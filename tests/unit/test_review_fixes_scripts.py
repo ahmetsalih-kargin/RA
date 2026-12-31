@@ -6,14 +6,13 @@ import gc
 import io
 import os
 import random
-import re
-import shutil
 import subprocess
 import sys
 import warnings
 
 import pytest
 
+from emulation_world import qemu_net  # noqa: F401  (a fixture)
 from scripts import makeNetwork as mn
 
 
@@ -95,10 +94,12 @@ def test_forward_ports_filter_dedupe_and_cap(capsys):
     assert capsys.readouterr().out.count("ports to forward") == 1
 
 
-def test_user_network_hostfwd_argument_stays_small(firmae_env, capsys):
+@pytest.mark.linux
+def test_user_network_hostfwd_argument_stays_small(firmae_env, capsys, qemu_net):
     firmae_env()
     ports = [("tcp", "0.0.0.0", 1000 + i) for i in range(50000)]
-    out = mn.qemuNetworkConfig("mips", [("10.0.2.15", "eth0", None, None, "br0")], True, ports, 1)
+    data = mn.qemuCmd(1, [("10.0.2.15", "eth0", None, None, "br0")], ports, "normal", "mips", "el", INIT, True)
+    out = qemu_net(data)
     assert out.count("hostfwd=") == 2 + mn.MAX_FORWARD_PORTS
     assert len(out) < 4096
     assert capsys.readouterr().out.count("ports to forward") == 1
@@ -109,7 +110,7 @@ def test_user_network_hostfwd_argument_stays_small(firmae_env, capsys):
 # --------------------------------------------------------------------------
 
 def test_network_limit_matches_the_nic_count():
-    assert mn.MAX_NETWORKS == 4      # interfaceNum of qemuNetworkConfig
+    assert mn.MAX_NETWORKS == 4      # interfaceNum of nicLayout
 
 
 def test_qemucmd_refuses_more_networks_than_nics(firmae_env):
@@ -142,7 +143,7 @@ def test_process_clips_networks_and_ip_files(proc, monkeypatch, capsys):
     monkeypatch.setattr(mn, "inferNetwork", lambda *a: (INIT, nets, None, None, []))
     monkeypatch.setattr(mn, "checkNetwork", lambda n: (n, "normal"))
     monkeypatch.setattr(mn, "qemuCmd", lambda iid, net, *a: seen.append(net) or "#!/bin/true\n")
-    mn.process(1, "mips", "el", False, str(proc / "run.sh"))
+    mn.process(1, "mips", "el", str(proc / "run.sh"))
     assert len(seen[0]) == mn.MAX_NETWORKS
     assert (proc / "ip_num").read_text() == "4"
     assert sorted(p.name for p in proc.glob("ip.*")) == ["ip.0", "ip.1", "ip.2", "ip.3"]
@@ -156,7 +157,7 @@ def test_process_closes_every_file(proc, monkeypatch):
     gc.collect()
     with warnings.catch_warnings():
         warnings.simplefilter("error", ResourceWarning)
-        mn.process(1, "mips", "el", False, str(proc / "run.sh"))
+        mn.process(1, "mips", "el", str(proc / "run.sh"))
         gc.collect()
     assert mn.readWebFlag(str(proc / "web")) is False
     assert mn.readWebFlag(str(proc / "missing")) is False

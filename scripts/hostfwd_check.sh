@@ -1,9 +1,9 @@
 #!/bin/bash
 # Web check of a user-network (DHCP mode) emulation, used by
 # scripts/run_mode.sh. Source it after firmae.config (needs qemu_pids,
-# CHECK_TIMEOUT, CURL_PROBE, CURL_HTTPS). firmae/hostfwd.py is its Python twin,
-# used by check_emulation (via firmae/check.py); equivalence is pinned by
-# tests/unit/test_check_py.py.
+# emulation_runs, CHECK_TIMEOUT, CURL_PROBE, CURL_HTTPS). Python twins, used by
+# check_emulation: firmae/hostfwd.py and check_hostfwd of firmae/check.py;
+# tests/unit/test_check_py.py runs both on the same cases.
 #
 # QEMU forwards the guest's ports to loopback ports that makeNetwork.py chose
 # and recorded in scratch/<IID>/hostfwd, one "<tcp|udp> <guest port> <host
@@ -61,30 +61,6 @@ read_hostfwd () {
     return 0
 }
 
-# pid_running <PID>: the process exists and is not a zombie (an exited child
-# that nobody has waited for yet still answers `kill -0`).
-pid_running () {
-    local STAT
-    [[ "${1}" =~ ^[0-9]+$ ]] || return 1
-    STAT=`cat "/proc/${1}/stat" 2>/dev/null` || return 1
-    STAT=${STAT##*) }
-    [ -n "${STAT}" ] && [[ "${STAT:0:1}" != [ZX] ]]
-}
-
-# hostfwd_emulation_state <IID> [<run.sh PID>]: "running" (this image's QEMU
-# runs), "starting" (not yet, but run.sh -- or, without a PID, possibly a
-# run.sh started next to us -- is still there) or "dead" (run.sh is gone and
-# no QEMU of this image runs: e.g. its pre-check found a host port taken).
-hostfwd_emulation_state () {
-    if [ -n "`qemu_pids "${1}"`" ]; then
-        echo running
-    elif [ -z "${2:-}" ] || pid_running "${2}"; then
-        echo starting
-    else
-        echo dead
-    fi
-}
-
 # hostfwd_owned_by_qemu <IID> <host port>: every TCP listener on <port> belongs
 # to a QEMU process of this image (`ss -p`; root sees every owner). No ss, no
 # listener or an owner we cannot see counts as "not ours": we would rather
@@ -117,7 +93,7 @@ hostfwd_owned_by_qemu () {
     return 0
 }
 
-# check_hostfwd <IID> <http host port|""> <https host port|""> [<run.sh PID>]:
+# check_hostfwd <IID> <http host port|""> <https host port|"">:
 # like check_network (same CHECK_TIMEOUT, same output "<IP|None> <ping> <web>
 # <ping time> <web time>"), but probes only http://127.0.0.1:<port> and
 # https://127.0.0.1:<port> of the forwarded guest ports -- never the host's own
@@ -125,12 +101,12 @@ hostfwd_owned_by_qemu () {
 # and pinging 127.0.0.1 only shows that the host is up. "ping" is reported
 # true exactly when the guest answered through the forward (the only proof
 # that its network is reachable from the host), with the web time as its time.
-# Probes only while this image's QEMU runs, stops at once when the emulation
-# is gone, and accepts an answer only from a port that QEMU listens on.
+# Probes only while this image's QEMU runs, and accepts an answer only from a
+# port that QEMU listens on.
 # Diagnostics go to stderr; stdout carries the result line only.
 check_hostfwd () {
-    local IID=${1} HTTP=${2} HTTPS=${3} RUN_PID=${4:-} START_TIME CURRENT_TIME t_start t_end
-    local WEB=false WTIME=-1 STATE PORT
+    local IID=${1} HTTP=${2} HTTPS=${3} START_TIME CURRENT_TIME t_start t_end
+    local WEB=false WTIME=-1 PORT
     if [ -z "${HTTP}" ] && [ -z "${HTTPS}" ]; then
         echo "None false false -1 -1"
         return 0
@@ -140,13 +116,8 @@ check_hostfwd () {
     CURRENT_TIME=${START_TIME}
     t_start=$(date +%s.%N)
     while [ ${CURRENT_TIME} -le $((START_TIME + CHECK_TIMEOUT)) ]; do
-        STATE=`hostfwd_emulation_state "${IID}" "${RUN_PID}"`
-        if [ "${STATE}" = dead ]; then
-            echo "[!] hostfwd: the emulation of image ${IID} is not running (run.sh ended, no QEMU); web=false" >&2
-            break
-        fi
         PORT=""
-        if [ "${STATE}" = running ]; then
+        if emulation_runs "${IID}"; then
             if [ -n "${HTTP}" ] && "${CURL_PROBE[@]}" "http://127.0.0.1:${HTTP}"; then
                 PORT=${HTTP}
             elif [ -n "${HTTPS}" ] && "${CURL_PROBE[@]}" "${CURL_HTTPS[@]}" "https://127.0.0.1:${HTTPS}"; then
@@ -170,10 +141,4 @@ check_hostfwd () {
     else
         echo "None false false -1 -1"
     fi
-}
-
-# is_user_network <work dir>: the image runs in DHCP / user-network mode
-# (makeNetwork.py wrote "true" to isDhcp; same test as check_emulation.sh).
-is_user_network () {
-    grep -sq true "${1}/isDhcp"
 }

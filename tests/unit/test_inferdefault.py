@@ -10,7 +10,6 @@ whose read never returns" (the old code blocked on it forever).
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 

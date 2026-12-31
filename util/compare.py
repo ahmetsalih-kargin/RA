@@ -32,8 +32,6 @@ fileList = [
     ".qemu.final.serial.log.swp",
 ]
 
-folderwhitelist = ["/dev", "/share"]
-
 # directories of the mounted image that are not compared
 SKIPPED_PREFIXES = ("/dev", "/share", "/tmp/dev", "/usr/dev")
 
@@ -163,28 +161,6 @@ def attach_loop(imagefile):
     return dev
 
 
-def checkExist(brand, tarfile, imagefile):
-    resultDir = result_dir(brand, tarfile)
-    work = tempfile.mkdtemp(prefix="compare_work_", dir=".")
-    try:
-        tardir = os.path.join(work, "tar")
-        os.makedirs(tardir)
-        extract_tar(tarfile, tardir)
-
-        for dirname, dirnames, filenames in os.walk(tardir):
-            for filename in filenames:
-                if filename.find("preinit") != -1:
-                    filepath = os.path.join(dirname, filename)
-                    if not is_comparable(filepath):
-                        continue
-                    print("[*] find init file : " + filepath)
-                    dstfilepath = os.path.join(resultDir, os.path.relpath(filepath, tardir))
-                    os.makedirs(os.path.dirname(dstfilepath), exist_ok=True)
-                    copy_file(filepath, dstfilepath)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-
-
 def compareconf(brand, tarfile, imagefile):
     resultDir = result_dir(brand, tarfile)
     for dirname, dirnames, filenames in os.walk(os.path.dirname(imagefile)):
@@ -294,7 +270,6 @@ def main():
 
                 brand = brand_of(tarfile)
                 print("[*] compare now - " + tarfile)
-                # checkExist(brand, tarfile, imagefile)
                 try:
                     compare(brand, tarfile, imagefile)
                     compareconf(brand, tarfile, imagefile)
